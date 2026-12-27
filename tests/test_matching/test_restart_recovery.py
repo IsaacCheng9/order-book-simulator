@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 import orjson
 import pytest
 from aiokafka import ConsumerRecord, TopicPartition
+from aiokafka.consumer.subscription_state import SubscriptionState
 
 from order_book_simulator.common.cache import order_book_cache
 from order_book_simulator.market_data.analytics import MarketDataAnalytics
@@ -2030,3 +2031,148 @@ async def test_sync_state_to_cache_revocation_fences_analytics_and_multicast(
     assert analytics_stocks == [stock_a]
     mock_multicast.seed_sequence.assert_not_called()
     assert await order_book_cache.get_order_book(stock_b) is None
+
+
+@pytest.mark.asyncio
+async def test_revocation_with_stale_subscription_assignment_waits_before_on_ready(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Block on_ready until on_partitions_assigned finishes after revocation."""
+    cluster = InMemoryKafkaCluster()
+    # Committed offset 0 exercises the empty-replay fast path where an
+    # unguarded retry would prematurely call on_ready while revoked.
+    cluster.committed_offset = 0
+    events: list[str] = []
+
+    class SubscriptionRebalanceConsumer(ReplayableKafkaConsumer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._subscription = SubscriptionState()
+            self._revoked_once = False
+            self._rebalance_polls = 0
+
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del pattern
+            self._subscription.subscribe(topics=set(topics), listener=listener)
+
+        def assignment(self) -> set[TopicPartition]:
+            return set(self._subscription.assigned_partitions())
+
+        async def start(self) -> None:
+            await super().start()
+            self._subscription.assign_from_subscribed({self._cluster.tp})
+            if self._subscription.listener is not None:
+                self._subscription.listener.on_partitions_assigned({self._cluster.tp})
+
+        async def committed(self, tp: TopicPartition) -> int | None:
+            offset = await super().committed(tp)
+            if not self._revoked_once:
+                self._revoked_once = True
+                # Real aiokafka marks reassignment_in_progress=True while
+                # keeping assigned_partitions() populated with old partitions.
+                self._subscription.begin_reassignment()
+                assert self._subscription.reassignment_in_progress is True
+                assert self.assignment() == {self._cluster.tp}
+                events.append("revoked")
+                if self._subscription.listener is not None:
+                    self._subscription.listener.on_partitions_revoked(
+                        {self._cluster.tp}
+                    )
+            return offset
+
+        async def getmany(self, *partitions, timeout_ms=0, max_records=None):
+            del partitions, timeout_ms, max_records
+            if self._subscription.reassignment_in_progress:
+                self._rebalance_polls += 1
+                events.append(f"rebalance_poll_{self._rebalance_polls}")
+                if self._rebalance_polls < 2:
+                    return {}
+                self._subscription.assign_from_subscribed({self._cluster.tp})
+                events.append("assigned")
+                if self._subscription.listener is not None:
+                    self._subscription.listener.on_partitions_assigned(
+                        {self._cluster.tp}
+                    )
+                return {}
+            return {}
+
+    SubscriptionRebalanceConsumer.cluster = cluster
+    SubscriptionRebalanceConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", SubscriptionRebalanceConsumer
+    )
+
+    async def on_ready() -> None:
+        events.append("on_ready")
+
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    consumer = OrderConsumer(matching_engine=engine, on_ready=on_ready)
+    await consumer.start()
+
+    assert events == [
+        "revoked",
+        "rebalance_poll_1",
+        "rebalance_poll_2",
+        "assigned",
+        "on_ready",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unfinished_reassignment_fails_closed_without_calling_on_ready(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Fail closed and never call on_ready if reassignment never completes."""
+    cluster = InMemoryKafkaCluster()
+    cluster.committed_offset = 0
+
+    class StuckReassignmentConsumer(ReplayableKafkaConsumer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._subscription = SubscriptionState()
+            self._revoked_once = False
+
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del pattern
+            self._subscription.subscribe(topics=set(topics), listener=listener)
+
+        def assignment(self) -> set[TopicPartition]:
+            return set(self._subscription.assigned_partitions())
+
+        async def start(self) -> None:
+            await super().start()
+            self._subscription.assign_from_subscribed({self._cluster.tp})
+            if self._subscription.listener is not None:
+                self._subscription.listener.on_partitions_assigned({self._cluster.tp})
+
+        async def committed(self, tp: TopicPartition) -> int | None:
+            offset = await super().committed(tp)
+            if not self._revoked_once:
+                self._revoked_once = True
+                self._subscription.begin_reassignment()
+                if self._subscription.listener is not None:
+                    self._subscription.listener.on_partitions_revoked(
+                        {self._cluster.tp}
+                    )
+            return offset
+
+        async def getmany(self, *partitions, timeout_ms=0, max_records=None):
+            del partitions, timeout_ms, max_records
+            return {}
+
+    StuckReassignmentConsumer.cluster = cluster
+    StuckReassignmentConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", StuckReassignmentConsumer
+    )
+
+    on_ready = AsyncMock()
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    with pytest.raises(RuntimeError, match="failed to stabilise"):
+        await OrderConsumer(matching_engine=engine, on_ready=on_ready).start()
+
+    on_ready.assert_not_awaited()

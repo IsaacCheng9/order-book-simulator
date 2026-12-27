@@ -115,9 +115,34 @@ class OrderConsumer:
         self.on_ready = on_ready
         self._rebalance_generation: int = 0
         self._replayed_generation: int = -1
+        self._assignment_ready: bool = True
+        self._assignment_event: asyncio.Event = asyncio.Event()
+        self._assignment_event.set()
+
+    def _is_reassignment_in_progress(self) -> bool:
+        """Return True while aiokafka reports an unfinished group rebalance."""
+        if self.consumer is None:
+            return False
+        subscription = getattr(self.consumer, "_subscription", None)
+        if subscription is None:
+            return False
+        return bool(getattr(subscription, "reassignment_in_progress", False))
+
+    def _is_assignment_ready(self) -> bool:
+        """Return True when partition assignment completed and is not revoking."""
+        return self._assignment_ready and not self._is_reassignment_in_progress()
+
+    def _is_generation_active(self, expected_generation: int) -> bool:
+        """Return True when expected_generation is current and assigned."""
+        return (
+            self._rebalance_generation == expected_generation
+            and self._is_assignment_ready()
+        )
 
     def _handle_partitions_revoked(self, revoked: Any) -> None:
         """Reset in-memory order books when Kafka revokes assigned partitions."""
+        self._assignment_ready = False
+        self._assignment_event.clear()
         self._rebalance_generation += 1
         if revoked:
             revoked_sorted = sorted(revoked, key=lambda tp: (tp.topic, tp.partition))
@@ -129,8 +154,13 @@ class OrderConsumer:
 
     def _handle_partitions_assigned(self, assigned: Any) -> None:
         """Require committed-offset replay after a Kafka partition assignment."""
-        self._rebalance_generation += 1
         assigned_sorted = sorted(assigned, key=lambda tp: (tp.topic, tp.partition))
+        self._rebalance_generation += 1
+        self._assignment_ready = bool(assigned_sorted)
+        if self._assignment_ready:
+            self._assignment_event.set()
+        else:
+            self._assignment_event.clear()
         logger.info(
             f"Partitions assigned: {assigned_sorted}. "
             "Committed-offset replay required before live processing."
@@ -526,23 +556,47 @@ class OrderConsumer:
                 self.consumer.assignment(),
                 key=lambda tp: (tp.topic, tp.partition),
             )
-            # If assignment has not settled yet, trigger a brief poll before
-            # checking again so startup replay never silently skips assigned
-            # work. Rewind any records prefetched during assignment so fresh
-            # partitions never lose their first batch.
-            if not partitions:
+            # If assignment has not settled yet (including while aiokafka is
+            # mid-rebalance and assignment() still exposes revoked partitions),
+            # wait briefly until assignment completes. Rewind any records
+            # prefetched during assignment so fresh partitions never lose their
+            # first batch.
+            if not partitions or not self._is_assignment_ready():
                 for _ in range(5):
+                    if (
+                        partitions
+                        and not self._assignment_ready
+                        and not self._is_reassignment_in_progress()
+                    ):
+                        try:
+                            await asyncio.wait_for(
+                                self._assignment_event.wait(),
+                                timeout=0.05,
+                            )
+                        except TimeoutError:
+                            pass
+                    if partitions and self._is_assignment_ready():
+                        break
                     prefetched = await self.consumer.getmany(timeout_ms=200)
                     current_assignment = self.consumer.assignment()
-                    for tp, records in prefetched.items():
-                        if records and tp in current_assignment:
-                            self.consumer.seek(tp, records[0].offset)
+                    if not self._is_reassignment_in_progress():
+                        for tp, records in prefetched.items():
+                            if records and tp in current_assignment:
+                                self.consumer.seek(tp, records[0].offset)
                     partitions = sorted(
                         current_assignment,
                         key=lambda tp: (tp.topic, tp.partition),
                     )
-                    if partitions:
+                    if partitions and self._is_assignment_ready():
                         break
+            if not self._is_assignment_ready():
+                logger.info(
+                    "Kafka partition assignment not ready for replay "
+                    f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
+                    "retrying."
+                )
+                self.matching_engine.order_books.clear()
+                continue
             if not partitions:
                 raise RuntimeError(
                     "OrderConsumer started with no assigned partitions; "
@@ -558,7 +612,7 @@ class OrderConsumer:
             for tp in partitions:
                 committed_by_tp[tp] = await self.consumer.committed(tp)
 
-            if self._rebalance_generation != target_generation:
+            if not self._is_generation_active(target_generation):
                 logger.info(
                     "Kafka rebalance detected while loading offsets for replay "
                     f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
@@ -590,7 +644,7 @@ class OrderConsumer:
                         "history as live traffic."
                     )
                 if hasattr(self.consumer, "commit"):
-                    if self._rebalance_generation != target_generation:
+                    if not self._is_generation_active(target_generation):
                         logger.info(
                             "Kafka rebalance detected before baseline offset commit "
                             f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
@@ -600,7 +654,7 @@ class OrderConsumer:
                         continue
                     baseline_offsets = dict.fromkeys(missing_committed_partitions, 0)
                     await self.consumer.commit(baseline_offsets)
-                    if self._rebalance_generation != target_generation:
+                    if not self._is_generation_active(target_generation):
                         logger.info(
                             "Kafka rebalance detected during baseline offset commit "
                             f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
@@ -617,7 +671,7 @@ class OrderConsumer:
                 replay_targets.append((tp, 0, committed_offset))
 
             if not replay_targets:
-                if self._rebalance_generation != target_generation:
+                if not self._is_generation_active(target_generation):
                     self.matching_engine.order_books.clear()
                     continue
                 self._replayed_generation = target_generation
@@ -626,7 +680,7 @@ class OrderConsumer:
             replayed_count = 0
             rebalance_interrupted = False
             for tp, start_offset, target_offset in replay_targets:
-                if self._rebalance_generation != target_generation:
+                if not self._is_generation_active(target_generation):
                     rebalance_interrupted = True
                     break
                 self.consumer.seek(tp, start_offset)
@@ -634,14 +688,14 @@ class OrderConsumer:
                 empty_polls = 0
                 while next_offset < target_offset:
                     batches = await self.consumer.getmany(tp, timeout_ms=1000)
-                    if self._rebalance_generation != target_generation:
+                    if not self._is_generation_active(target_generation):
                         rebalance_interrupted = True
                         break
                     records = batches.get(tp, [])
                     if not records:
                         if hasattr(self.consumer, "position"):
                             current_pos = await self.consumer.position(tp)
-                            if self._rebalance_generation != target_generation:
+                            if not self._is_generation_active(target_generation):
                                 rebalance_interrupted = True
                                 break
                             if current_pos >= target_offset:
@@ -659,14 +713,14 @@ class OrderConsumer:
 
                     empty_polls = 0
                     for record in records:
-                        if self._rebalance_generation != target_generation:
+                        if not self._is_generation_active(target_generation):
                             rebalance_interrupted = True
                             break
                         if record.offset >= target_offset:
                             next_offset = target_offset
                             break
                         await self._process_message(record, publish=False)
-                        if self._rebalance_generation != target_generation:
+                        if not self._is_generation_active(target_generation):
                             rebalance_interrupted = True
                             break
                         replayed_count += 1
@@ -681,7 +735,9 @@ class OrderConsumer:
                 # first uncommitted offset without dropping or double-replaying.
                 self.consumer.seek(tp, target_offset)
 
-            if rebalance_interrupted or self._rebalance_generation != target_generation:
+            if rebalance_interrupted or not self._is_generation_active(
+                target_generation
+            ):
                 logger.info(
                     "Kafka rebalance detected during replay "
                     f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
@@ -693,11 +749,11 @@ class OrderConsumer:
             await self.matching_engine.sync_state_to_cache(
                 should_continue=(
                     lambda expected_generation=target_generation: (
-                        self._rebalance_generation == expected_generation
+                        self._is_generation_active(expected_generation)
                     )
                 )
             )
-            if self._rebalance_generation != target_generation:
+            if not self._is_generation_active(target_generation):
                 logger.info(
                     "Kafka rebalance detected during replay cache sync "
                     f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
@@ -736,6 +792,8 @@ class OrderConsumer:
             auto_offset_reset="earliest",
         )
         if hasattr(self.consumer, "subscribe"):
+            self._assignment_ready = False
+            self._assignment_event.clear()
             self.consumer.subscribe(
                 [self.topic],
                 listener=_OrderRebalanceListener(self),
@@ -764,11 +822,27 @@ class OrderConsumer:
 
         try:
             await self._replay_committed_orders()
+            if (
+                self._replayed_generation != self._rebalance_generation
+                or not self._is_assignment_ready()
+            ):
+                self.matching_engine.order_books.clear()
+                await self._replay_committed_orders()
+            if (
+                self._replayed_generation != self._rebalance_generation
+                or not self._is_assignment_ready()
+            ):
+                raise RuntimeError(
+                    "OrderConsumer assignment changed before startup readiness."
+                )
             if self.on_ready is not None:
                 await self.on_ready()
             async for message in self.consumer:
-                if self._replayed_generation != self._rebalance_generation:
-                    if hasattr(self.consumer, "seek"):
+                if (
+                    self._replayed_generation != self._rebalance_generation
+                    or not self._is_assignment_ready()
+                ):
+                    if hasattr(self.consumer, "seek") and self._is_assignment_ready():
                         self.consumer.seek(
                             TopicPartition(message.topic, message.partition),
                             message.offset,
