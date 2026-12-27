@@ -411,3 +411,33 @@ def test_bounded_processed_order_ids_tracks_completed_resting_and_market_orders(
     assert market_buy["id"] in book.processed_order_ids
     assert empty_market["id"] in book.processed_order_ids
     assert len(book.processed_order_ids) == 2
+
+
+def test_order_book_rejects_negative_max_recent_order_ids() -> None:
+    """Reject negative max_recent_order_ids bounds on OrderBook creation."""
+    with pytest.raises(ValueError, match="non-negative"):
+        OrderBook(stock_id=uuid4(), ticker="TEST", max_recent_order_ids=-1)
+
+
+def test_bounded_processed_order_ids_zero_retains_only_active_orders() -> None:
+    """Track active orders without retaining terminal IDs when bound is 0."""
+    book = OrderBook(stock_id=uuid4(), ticker="TEST", max_recent_order_ids=0)
+
+    resting_bid = create_order(price=Decimal(90), quantity=Decimal(10))
+    book.add_order(resting_bid)
+
+    cancelled_sell = create_order(
+        price=Decimal(100), quantity=Decimal(5), side=OrderSide.SELL
+    )
+    book.add_order(cancelled_sell)
+    assert book.cancel_order(cancelled_sell["id"]) is True
+
+    market_buy = create_order(
+        price=None, quantity=Decimal(1), order_type=OrderType.MARKET
+    )
+    book.add_order(market_buy)
+
+    assert resting_bid["id"] in book.processed_order_ids
+    assert cancelled_sell["id"] not in book.processed_order_ids
+    assert market_buy["id"] not in book.processed_order_ids
+    assert len(book.processed_order_ids) == 1

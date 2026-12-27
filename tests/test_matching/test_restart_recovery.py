@@ -1429,3 +1429,131 @@ async def test_rebalance_during_cache_sync_retries_without_dict_mutation_error(
     assert set(engine.order_books.keys()) == {aapl_id, msft_id}
     assert UUID(aapl_sell_id) in engine.order_books[aapl_id].order_id_to_order
     assert UUID(msft_buy_id) in engine.order_books[msft_id].order_id_to_order
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rebalance_point",
+    ["committed", "redis_scan", "baseline_commit"],
+)
+async def test_rebalance_during_replay_preflight_retries_cleanly(
+    rebalance_point: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Retry replay cleanly when a rebalance fires during replay preflight."""
+    stock_id = uuid4()
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+
+    cluster = InMemoryKafkaCluster()
+    cluster.append(
+        {
+            "type": "order",
+            "id": str(uuid4()),
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "price": "100.00",
+            "quantity": "10",
+            "gateway_received_at": base.isoformat(),
+        }
+    )
+
+    counts = {"committed": 0, "scan": 0, "baseline_commit": 0}
+
+    class PreflightRebalancingConsumer(ReplayableKafkaConsumer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.listener: Any = None
+            self._rebalanced = False
+
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del topics, pattern
+            self.listener = listener
+
+        async def start(self) -> None:
+            await super().start()
+            if self.listener is not None:
+                self.listener.on_partitions_assigned({self._cluster.tp})
+
+        async def committed(self, tp: TopicPartition) -> int | None:
+            counts["committed"] += 1
+            result = await super().committed(tp)
+            if (
+                rebalance_point == "committed"
+                and not self._rebalanced
+                and self.listener is not None
+            ):
+                self._rebalanced = True
+                self.listener.on_partitions_revoked({self._cluster.tp})
+                self.listener.on_partitions_assigned({self._cluster.tp})
+            return result
+
+        async def commit(
+            self,
+            offsets: dict[TopicPartition, int] | None = None,
+        ) -> None:
+            if offsets is not None:
+                counts["baseline_commit"] += 1
+            await super().commit(offsets)
+            if (
+                offsets is not None
+                and rebalance_point == "baseline_commit"
+                and not self._rebalanced
+                and self.listener is not None
+            ):
+                self._rebalanced = True
+                self.listener.on_partitions_revoked({self._cluster.tp})
+                self.listener.on_partitions_assigned({self._cluster.tp})
+
+    PreflightRebalancingConsumer.cluster = cluster
+    PreflightRebalancingConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", PreflightRebalancingConsumer
+    )
+
+    producer = AsyncMock()
+    engine = MatchingEngine(producer, MarketDataAnalytics(order_book_cache.redis))
+
+    ready_generations_equal: list[bool] = []
+    consumer: OrderConsumer | None = None
+
+    async def on_ready() -> None:
+        assert consumer is not None
+        ready_generations_equal.append(
+            consumer._replayed_generation == consumer._rebalance_generation
+        )
+
+    consumer = OrderConsumer(matching_engine=engine, on_ready=on_ready)
+
+    rebalanced_scan = False
+    original_has_cached = consumer._has_cached_delta_sequences
+
+    async def spy_has_cached_delta_sequences() -> bool:
+        nonlocal rebalanced_scan
+        counts["scan"] += 1
+        result = await original_has_cached()
+        if rebalance_point == "redis_scan" and not rebalanced_scan:
+            rebalanced_scan = True
+            assert consumer is not None
+            consumer._handle_partitions_revoked({cluster.tp})
+            consumer._handle_partitions_assigned({cluster.tp})
+        return result
+
+    monkeypatch.setattr(
+        consumer,
+        "_has_cached_delta_sequences",
+        spy_has_cached_delta_sequences,
+    )
+
+    await consumer.start()
+
+    assert counts["committed"] == 2
+    assert counts["baseline_commit"] == 1
+    assert counts["scan"] == (2 if rebalance_point == "redis_scan" else 1)
+    assert ready_generations_equal == [True]
+    assert cluster.committed_offset == 1
+    producer.send_and_wait.assert_awaited_once()
+    assert engine.order_books[stock_id].delta_buffer.current_sequence == 1

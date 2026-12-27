@@ -1,5 +1,4 @@
 from collections import OrderedDict
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -74,10 +73,6 @@ class _BoundedOrderIdTracker:
 
     def __len__(self) -> int:
         return len(self._active_orders) + len(self._recent)
-
-    def __iter__(self) -> Iterator[UUID]:
-        yield from self._active_orders
-        yield from self._recent
 
 
 class OrderBook:

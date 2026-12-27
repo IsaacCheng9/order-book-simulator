@@ -237,9 +237,11 @@ class MatchingEngine:
     async def sync_state_to_cache(self) -> None:
         """Sync rebuilt in-memory order books and delta buffers to Redis.
 
-        Called once after startup Kafka replay completes so Redis holds the
-        current snapshot, bounded delta history, and sequence watermark for
-        every recovered stock, even if Redis started empty.
+        Called after each committed-offset Kafka replay (on startup and after
+        rebalances) so Redis holds the current snapshot, bounded delta history,
+        and sequence watermark for every recovered stock, even if Redis started
+        empty. When a multicast publisher is configured, also seeds recovered
+        per-symbol sequence numbers.
         """
         for stock_id, order_book in list(self.order_books.items()):
             current_sequence = order_book.delta_buffer.current_sequence

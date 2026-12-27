@@ -724,10 +724,6 @@ class OrderConsumer:
 
         try:
             await self._replay_committed_orders()
-            if self._replayed_generation != self._rebalance_generation:
-                raise RuntimeError(
-                    "OrderConsumer replay did not stabilise before live startup."
-                )
             if self.on_ready is not None:
                 await self.on_ready()
             async for message in self.consumer:
