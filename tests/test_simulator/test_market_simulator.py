@@ -1031,3 +1031,120 @@ async def test_generation_time_passive_classification_survives_mid_drift(
 
     assert list(simulator._tracked_orders) == [("gw-passive-id", "AAPL")]
     assert not simulator._order_passive_flags
+
+
+@pytest.mark.asyncio
+async def test_order_passive_flags_fifo_eviction_falls_back_to_live_mid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Evict oldest passive flags FIFO and fall back cleanly on cache miss."""
+    simulator = MarketSimulator(
+        tickers=["AAPL"],
+        base_prices={"AAPL": 175.0},
+        min_order_sizes={"AAPL": Decimal(1)},
+        max_order_sizes={"AAPL": Decimal(10)},
+        cancel_ratio=0.0,
+        num_workers=1,
+        num_producers=1,
+        queue_size=10,
+    )
+    simulator._max_passive_flags = 2
+
+    evicted_now_passive = OrderRequest(
+        user_id=uuid4(),
+        ticker="AAPL",
+        type=OrderType.LIMIT,
+        side=OrderSide.SELL,
+        price=Decimal("174.95"),
+        quantity=Decimal(5),
+        time_in_force="DAY",
+        client_order_id="cid-1",
+    )
+    evicted_now_aggressive = OrderRequest(
+        user_id=uuid4(),
+        ticker="AAPL",
+        type=OrderType.LIMIT,
+        side=OrderSide.BUY,
+        price=Decimal("174.95"),
+        quantity=Decimal(5),
+        time_in_force="DAY",
+        client_order_id="cid-2",
+    )
+    retained_passive = OrderRequest(
+        user_id=uuid4(),
+        ticker="AAPL",
+        type=OrderType.LIMIT,
+        side=OrderSide.BUY,
+        price=Decimal("174.95"),
+        quantity=Decimal(5),
+        time_in_force="DAY",
+        client_order_id="cid-3",
+    )
+    retained_aggressive = OrderRequest(
+        user_id=uuid4(),
+        ticker="AAPL",
+        type=OrderType.LIMIT,
+        side=OrderSide.SELL,
+        price=Decimal("174.95"),
+        quantity=Decimal(5),
+        time_in_force="DAY",
+        client_order_id="cid-4",
+    )
+
+    async def four_orders():
+        for order in (
+            evicted_now_passive,
+            evicted_now_aggressive,
+            retained_passive,
+            retained_aggressive,
+        ):
+            yield order
+
+    producer = simulator.producers[0]
+    monkeypatch.setattr(producer, "generate_orders_async", four_orders)
+
+    simulator.running = True
+    await simulator._run_producer(producer)
+
+    # FIFO cap of 2 evicts cid-1 and cid-2, retaining only cid-3 and cid-4.
+    assert list(simulator._order_passive_flags.items()) == [
+        ("cid-3", True),
+        ("cid-4", False),
+    ]
+
+    # Shift mid downward so live-mid classification flips for all four orders.
+    simulator.price_state.prices["AAPL"] = 174.0
+
+    fallback_cids: list[str | None] = []
+    original_is_passive = simulator._is_passive_limit_order
+
+    def spy_is_passive(order: OrderRequest) -> bool:
+        fallback_cids.append(order.client_order_id)
+        return original_is_passive(order)
+
+    monkeypatch.setattr(simulator, "_is_passive_limit_order", spy_is_passive)
+
+    session = MagicMock()
+    session.post = MagicMock(
+        side_effect=[
+            _make_response_cm(200, {"id": "gw-1"}),
+            _make_response_cm(200, {"id": "gw-2"}),
+            _make_response_cm(200, {"id": "gw-3"}),
+            _make_response_cm(200, {"id": "gw-4"}),
+        ]
+    )
+
+    for order in (
+        evicted_now_passive,
+        evicted_now_aggressive,
+        retained_passive,
+        retained_aggressive,
+    ):
+        assert await simulator._send_order_http(order, session, "http://gw:8000")
+
+    assert fallback_cids == ["cid-1", "cid-2"]
+    assert list(simulator._tracked_orders) == [
+        ("gw-1", "AAPL"),
+        ("gw-3", "AAPL"),
+    ]
+    assert not simulator._order_passive_flags

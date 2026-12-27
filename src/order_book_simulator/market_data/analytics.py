@@ -22,8 +22,11 @@ class MarketDataAnalytics:
     analytics processing.
 
     Attributes:
-        redis: Redis client instance for stream operations
-        _window_size: Number of entries to maintain in each stream
+        redis: Redis client instance for stream operations.
+        _window_size: Approximate maximum number of entries retained in each
+            depth stream (``market_data:{stock_id}``).
+        _trade_retention: Minimum age window retained in each trade stream
+            (``market_data_trades:{stock_id}``) for VWAP queries.
     """
 
     def __init__(
