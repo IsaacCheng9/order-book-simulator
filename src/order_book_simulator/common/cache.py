@@ -325,6 +325,37 @@ class OrderBookCache:
         resolved_key = fence_key or self.get_fence_key(stock_id)
         return resolved_key, fence_token
 
+    async def _check_and_advance_fence(
+        self,
+        fence_key: str | None,
+        fence_token: int | None,
+        *,
+        pipe: Any | None = None,
+    ) -> bool:
+        """Check and advance the Redis fencing token on non-Lua paths.
+
+        Args:
+            fence_key: Optional Redis key storing the active fencing token.
+            fence_token: Optional positive monotonic fencing token.
+            pipe: Optional Redis pipeline on which to queue fence updates.
+
+        Returns:
+            True if the write is allowed, or False if rejected by a newer
+            stored fencing token.
+        """
+        if fence_key is None or fence_token is None:
+            return True
+        raw_fence = await self.redis.get(fence_key)
+        current_fence = int(raw_fence) if raw_fence else 0
+        if current_fence > fence_token:
+            return False
+        if current_fence < fence_token:
+            if pipe is not None:
+                pipe.set(fence_key, fence_token)
+            else:
+                await self.redis.set(fence_key, fence_token)
+        return True
+
     def _get_order_book_key(self, stock_id: UUID) -> str:
         """
         Gets the Redis key for an order book.
@@ -724,26 +755,20 @@ class OrderBookCache:
 
         clear_trades = self.max_trade_history == 0
         if not new_deltas and not serialised_trades and not clear_trades:
-            if resolved_fence_key is not None and resolved_fence_token is not None:
-                raw_fence = await self.redis.get(resolved_fence_key)
-                current_fence = int(raw_fence) if raw_fence else 0
-                if current_fence > resolved_fence_token:
-                    return False
-                if current_fence < resolved_fence_token:
-                    await self.redis.set(resolved_fence_key, resolved_fence_token)
+            if not await self._check_and_advance_fence(
+                resolved_fence_key, resolved_fence_token
+            ):
+                return False
             await self.redis.set(book_key, serialised_snapshot)
             return True
 
         latest_seq = new_deltas[-1].sequence_number if new_deltas else None
         if hasattr(self.redis, "pipeline"):
             async with self.redis.pipeline(transaction=True) as pipe:
-                if resolved_fence_key is not None and resolved_fence_token is not None:
-                    raw_fence = await self.redis.get(resolved_fence_key)
-                    current_fence = int(raw_fence) if raw_fence else 0
-                    if current_fence > resolved_fence_token:
-                        return False
-                    if current_fence < resolved_fence_token:
-                        pipe.set(resolved_fence_key, resolved_fence_token)
+                if not await self._check_and_advance_fence(
+                    resolved_fence_key, resolved_fence_token, pipe=pipe
+                ):
+                    return False
                 pipe.set(book_key, serialised_snapshot)
                 if serialised_deltas:
                     pipe.rpush(deltas_key, *serialised_deltas)
@@ -757,13 +782,10 @@ class OrderBookCache:
                     pipe.set(seq_key, latest_seq)
                 await pipe.execute()
         else:
-            if resolved_fence_key is not None and resolved_fence_token is not None:
-                raw_fence = await self.redis.get(resolved_fence_key)
-                current_fence = int(raw_fence) if raw_fence else 0
-                if current_fence > resolved_fence_token:
-                    return False
-                if current_fence < resolved_fence_token:
-                    await self.redis.set(resolved_fence_key, resolved_fence_token)
+            if not await self._check_and_advance_fence(
+                resolved_fence_key, resolved_fence_token
+            ):
+                return False
             await self.redis.set(book_key, serialised_snapshot)
             if serialised_deltas:
                 await self.redis.rpush(deltas_key, *serialised_deltas)  # pyrefly: ignore[not-async]
@@ -852,13 +874,10 @@ class OrderBookCache:
 
         if hasattr(self.redis, "pipeline"):
             async with self.redis.pipeline(transaction=True) as pipe:
-                if resolved_fence_key is not None and resolved_fence_token is not None:
-                    raw_fence = await self.redis.get(resolved_fence_key)
-                    current_fence = int(raw_fence) if raw_fence else 0
-                    if current_fence > resolved_fence_token:
-                        return False
-                    if current_fence < resolved_fence_token:
-                        pipe.set(resolved_fence_key, resolved_fence_token)
+                if not await self._check_and_advance_fence(
+                    resolved_fence_key, resolved_fence_token, pipe=pipe
+                ):
+                    return False
                 pipe.set(book_key, serialised_snapshot)
                 pipe.delete(deltas_key)
                 if serialised_deltas:
@@ -870,13 +889,10 @@ class OrderBookCache:
                 pipe.set(seq_key, current_sequence)
                 await pipe.execute()
         else:
-            if resolved_fence_key is not None and resolved_fence_token is not None:
-                raw_fence = await self.redis.get(resolved_fence_key)
-                current_fence = int(raw_fence) if raw_fence else 0
-                if current_fence > resolved_fence_token:
-                    return False
-                if current_fence < resolved_fence_token:
-                    await self.redis.set(resolved_fence_key, resolved_fence_token)
+            if not await self._check_and_advance_fence(
+                resolved_fence_key, resolved_fence_token
+            ):
+                return False
             await self.redis.set(book_key, serialised_snapshot)
             await self.redis.delete(deltas_key)
             if serialised_deltas:

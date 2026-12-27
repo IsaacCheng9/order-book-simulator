@@ -3509,3 +3509,54 @@ async def test_drain_active_work_same_task_no_deadlock_and_bounded_timeout(
     release_replace.set()
     listener_holder["listener"].on_partitions_assigned({cluster.tp})
     await asyncio.wait_for(start_task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_empty_on_partitions_assigned_keeps_assignment_unready_without_on_ready(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Keep assignment unready and skip on_ready when assigned an empty set."""
+    cluster = InMemoryKafkaCluster()
+
+    class EmptyAssignedListenerConsumer(ReplayableKafkaConsumer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.listener: Any = None
+
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del topics, pattern
+            self.listener = listener
+
+        def assignment(self) -> set[TopicPartition]:
+            return set()
+
+        async def start(self) -> None:
+            await super().start()
+            if self.listener is not None:
+                self.listener.on_partitions_assigned(set())
+
+        async def getmany(self, *partitions, timeout_ms=0, max_records=None):
+            del partitions, timeout_ms, max_records
+            return {}
+
+    EmptyAssignedListenerConsumer.cluster = cluster
+    EmptyAssignedListenerConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", EmptyAssignedListenerConsumer
+    )
+
+    on_ready = AsyncMock()
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    consumer = OrderConsumer(
+        matching_engine=engine,
+        on_ready=on_ready,
+        assignment_wait_timeout_seconds=0.05,
+    )
+
+    with pytest.raises(RuntimeError, match="failed to stabilise"):
+        await consumer.start()
+
+    assert consumer._is_assignment_ready() is False
+    on_ready.assert_not_awaited()
