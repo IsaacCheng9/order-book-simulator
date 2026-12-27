@@ -49,8 +49,9 @@ async def _cancel_subscriber_task(task: asyncio.Task[Any]) -> None:
 async def lifespan(app: FastAPI):
     # Start-up logic.
     try:
-        # Add the stocks to the database.
+        # Add the stocks to the database and clear any stale lookup cache.
         await load_all_us_stocks()
+        app_state.invalidate_stock_cache()
         redis_url = os.getenv("REDIS_URL", "redis://redis:6379/0")
         app_state.analytics_redis = Redis.from_url(redis_url, decode_responses=True)
         app_state.analytics = MarketDataAnalytics(app_state.analytics_redis)
@@ -95,6 +96,7 @@ async def lifespan(app: FastAPI):
         await _run_cleanup(
             "closing order book cache Redis client", order_book_cache.close
         )
+        app_state.invalidate_stock_cache()
 
 
 package_version = version("order-book-simulator")

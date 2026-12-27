@@ -7,6 +7,7 @@ from starlette.websockets import WebSocketDisconnect
 from order_book_simulator.common.cache import order_book_cache
 from order_book_simulator.database.connection import AsyncSessionLocal
 from order_book_simulator.database.queries import get_stock_by_ticker
+from order_book_simulator.gateway.app_state import app_state
 from order_book_simulator.gateway.ws_manager import ws_manager
 
 ws_router = APIRouter()
@@ -35,9 +36,13 @@ async def order_book_ws(
     """
     await websocket.accept()
 
-    # Validate the ticker against the DB.
-    async with AsyncSessionLocal() as db:
-        stock = await get_stock_by_ticker(ticker, db)
+    # Validate the ticker using the in-memory stock cache, hitting DB on miss.
+    stock = app_state.get_cached_stock(ticker)
+    if stock is None:
+        async with AsyncSessionLocal() as db:
+            stock = await app_state.get_or_load_stock(
+                ticker, db, loader=get_stock_by_ticker
+            )
     if not stock:
         await websocket.close(code=1008, reason=f"Ticker {ticker} not found")
         return

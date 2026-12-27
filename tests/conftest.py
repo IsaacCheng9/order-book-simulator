@@ -458,8 +458,10 @@ def mock_redis():
     # The concrete redis-py type is not structural, but this test double
     # implements the subset exercised by the cache tests.
     order_book_cache.redis = MockRedis()  # pyrefly: ignore[bad-argument-type]
+    app_state.invalidate_stock_cache()
     yield
     mock_data.clear()
+    app_state.invalidate_stock_cache()
 
 
 @pytest.fixture

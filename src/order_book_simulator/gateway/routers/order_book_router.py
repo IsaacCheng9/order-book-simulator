@@ -48,7 +48,13 @@ async def cancel_order(
         raise HTTPException(
             status_code=503, detail="Order processing service is unavailable"
         )
-    stock = await get_stock_by_ticker(ticker, db)
+    try:
+        stock = await app_state.get_or_load_stock(
+            ticker, db, loader=get_stock_by_ticker
+        )
+    finally:
+        # Release any DB connection back to the pool before Kafka network I/O.
+        await db.close()
     if not stock:
         raise HTTPException(status_code=404, detail=f"Stock ticker {ticker} not found")
     if stock_id is not None and stock_id != stock.id:
@@ -85,45 +91,49 @@ async def create_order(
             status_code=503, detail="Order processing service is unavailable"
         )
 
-    async with db.begin():
+    try:
         stock = await validate_order(order_request, db)
-        canonical_price = canonicalize_price(order_request.price, stock.price_precision)
-        canonical_quantity = canonicalize_quantity(order_request.quantity)
+    finally:
+        # Release the PostgreSQL session before Kafka network I/O.
+        await db.close()
 
-        order_record: OrderRecord = {
-            "id": uuid4(),
-            "stock_id": stock.id,
-            "ticker": stock.ticker,
-            "user_id": order_request.user_id,
-            "type": order_request.type,
-            "side": order_request.side,
-            "price": canonical_price,
-            "quantity": canonical_quantity,
-            "time_in_force": order_request.time_in_force,
-            "client_order_id": order_request.client_order_id,
-            "status": OrderStatus.PENDING,
-            "filled_quantity": Decimal(0),
-            "total_fee": Decimal(0),
-            "gateway_received_at": start_time.isoformat(),
-        }
+    canonical_price = canonicalize_price(order_request.price, stock.price_precision)
+    canonical_quantity = canonicalize_quantity(order_request.quantity)
 
-        await app_state.producer.send_order(order_record)
-        return OrderResponse(
-            id=order_record["id"],
-            user_id=order_record["user_id"],
-            ticker=order_record["ticker"],
-            type=order_record["type"],
-            side=order_record["side"],
-            status=order_record["status"],
-            price=order_record["price"],
-            quantity=order_record["quantity"],
-            filled_quantity=order_record["filled_quantity"],
-            total_fee=order_record["total_fee"],
-            time_in_force=order_record["time_in_force"],
-            client_order_id=order_record["client_order_id"],
-            created_at=start_time,
-            updated_at=start_time,
-        )
+    order_record: OrderRecord = {
+        "id": uuid4(),
+        "stock_id": stock.id,
+        "ticker": stock.ticker,
+        "user_id": order_request.user_id,
+        "type": order_request.type,
+        "side": order_request.side,
+        "price": canonical_price,
+        "quantity": canonical_quantity,
+        "time_in_force": order_request.time_in_force,
+        "client_order_id": order_request.client_order_id,
+        "status": OrderStatus.PENDING,
+        "filled_quantity": Decimal(0),
+        "total_fee": Decimal(0),
+        "gateway_received_at": start_time.isoformat(),
+    }
+
+    await app_state.producer.send_order(order_record)
+    return OrderResponse(
+        id=order_record["id"],
+        user_id=order_record["user_id"],
+        ticker=order_record["ticker"],
+        type=order_record["type"],
+        side=order_record["side"],
+        status=order_record["status"],
+        price=order_record["price"],
+        quantity=order_record["quantity"],
+        filled_quantity=order_record["filled_quantity"],
+        total_fee=order_record["total_fee"],
+        time_in_force=order_record["time_in_force"],
+        client_order_id=order_record["client_order_id"],
+        created_at=start_time,
+        updated_at=start_time,
+    )
 
 
 @order_book_router.get("/collection")
@@ -166,7 +176,7 @@ async def get_deltas(
         number if deltas are available, or the snapshot and the current delta
         sequence number as a fallback.
     """
-    stock = await get_stock_by_ticker(ticker, db)
+    stock = await app_state.get_or_load_stock(ticker, db, loader=get_stock_by_ticker)
     if not stock:
         raise HTTPException(
             status_code=404,
@@ -208,7 +218,7 @@ async def get_order_book(
     Returns:
         The order book for the specified stock.
     """
-    stock = await get_stock_by_ticker(ticker, db)
+    stock = await app_state.get_or_load_stock(ticker, db, loader=get_stock_by_ticker)
     if not stock:
         raise HTTPException(
             status_code=404,

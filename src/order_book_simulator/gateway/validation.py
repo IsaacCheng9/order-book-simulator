@@ -7,6 +7,7 @@ from order_book_simulator.common.events import MAX_NUMERIC_20_8_SCALE
 from order_book_simulator.common.models import OrderRequest, OrderType
 from order_book_simulator.database.db_models import Stock
 from order_book_simulator.database.queries import get_stock_by_ticker
+from order_book_simulator.gateway.app_state import CachedStock, app_state
 
 SUPPORTED_ORDER_TYPES = frozenset({OrderType.LIMIT, OrderType.MARKET})
 # Keep price * max_order_size (1,000,000) and total_amount below the
@@ -59,7 +60,9 @@ def canonicalize_price(price: Decimal | None, price_precision: int) -> Decimal |
     return price.quantize(tick_size)
 
 
-async def validate_order(order_request: OrderRequest, db: AsyncSession) -> Stock:
+async def validate_order(
+    order_request: OrderRequest, db: AsyncSession
+) -> Stock | CachedStock:
     """
     Validates an equity order request against business rules and current market
     conditions.
@@ -72,10 +75,12 @@ async def validate_order(order_request: OrderRequest, db: AsyncSession) -> Stock
         HTTPException if validation fails.
 
     Returns:
-        The validated Stock object.
+        The validated Stock or CachedStock object.
     """
-    # Look up stock by ticker.
-    stock = await get_stock_by_ticker(order_request.ticker, db)
+    # Look up stock by ticker (using in-memory cache on hit).
+    stock = await app_state.get_or_load_stock(
+        order_request.ticker, db, loader=get_stock_by_ticker
+    )
     if not stock:
         raise HTTPException(
             status_code=404, detail=f"Stock ticker {order_request.ticker} not found"
