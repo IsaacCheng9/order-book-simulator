@@ -138,23 +138,34 @@ class MatchingEngine:
                 delta messages.
         """
         self.order_books: dict[UUID, OrderBook] = {}
-        self._stock_fence_tokens: dict[UUID, int] = {}
+        self._ownership_epoch: int | None = None
         self.producer: AIOKafkaProducer = kafka_producer
         self.analytics: MarketDataAnalytics = analytics
         self.multicast_publisher: MulticastPublisher | None = multicast_publisher
 
-    def clear_fence_tokens(self) -> None:
-        """Drop all cached per-stock Redis fencing tokens."""
-        self._stock_fence_tokens.clear()
+    def set_ownership_epoch(self, epoch: int | None) -> None:
+        """Set or clear the active Kafka assignment fencing epoch.
 
-    async def _ensure_fence_token(self, stock_id: UUID) -> tuple[str, int]:
-        """Return the Redis fence key and active fencing token for stock_id."""
-        fence_key = order_book_cache.get_fence_key(stock_id)
-        token = self._stock_fence_tokens.get(stock_id)
-        if token is None:
-            token = await order_book_cache.acquire_fence_token(fence_key)
-            self._stock_fence_tokens[stock_id] = token
-        return fence_key, token
+        Args:
+            epoch: Positive monotonic epoch bound to the active Kafka
+                assignment, or None when no partitions are owned.
+
+        Raises:
+            ValueError: If epoch is provided and is not a positive integer.
+        """
+        if epoch is not None and (isinstance(epoch, bool) or epoch <= 0):
+            raise ValueError("ownership epoch must be a positive integer or None")
+        self._ownership_epoch = epoch
+
+    def clear_fence_tokens(self) -> None:
+        """Clear the active Redis fencing epoch."""
+        self.set_ownership_epoch(None)
+
+    def _get_fence_args(self, stock_id: UUID) -> tuple[str | None, int | None]:
+        """Return (fence_key, fence_token) when an ownership epoch is active."""
+        if self._ownership_epoch is None:
+            return None, None
+        return order_book_cache.get_fence_key(stock_id), self._ownership_epoch
 
     def _publish_deltas_to_multicast(
         self,
@@ -214,6 +225,42 @@ class MatchingEngine:
             serialised.append(normalised)
         return serialised
 
+    async def _record_analytics_state(
+        self,
+        *,
+        stock_id: UUID,
+        order_book: OrderBook,
+        serialised_trades: list[dict[str, Any]],
+        fence_key: str | None = None,
+        fence_token: int | None = None,
+    ) -> bool:
+        """Record book depth and trades to analytics under the active fence.
+
+        Returns:
+            True if applied or superseded under a valid fence, or False if
+            rejected by a newer fencing token.
+        """
+        result = await self.analytics.record_state_from_order_book(
+            stock_id=stock_id,
+            last_trade_price=(
+                Decimal(serialised_trades[-1]["price"]) if serialised_trades else None
+            ),
+            last_trade_quantity=(
+                Decimal(serialised_trades[-1]["quantity"])
+                if serialised_trades
+                else None
+            ),
+            trades=serialised_trades,
+            sequence_number=order_book.delta_buffer.current_sequence,
+            best_bid=order_book.best_bid,
+            best_ask=order_book.best_ask,
+            bid_depth=order_book.total_bid_depth,
+            ask_depth=order_book.total_ask_depth,
+            fence_key=fence_key,
+            fence_token=fence_token,
+        )
+        return result is not False
+
     async def _publish_market_data(
         self,
         stock_id: UUID,
@@ -224,9 +271,10 @@ class MatchingEngine:
         event_time: datetime | None = None,
         *,
         trades_serialised: bool = False,
+        should_continue: Callable[[], bool] | None = None,
     ) -> None:
         """
-        Publishes market data updates for a stock.
+        Publishes market data updates for a stock to Kafka.
 
         Args:
             stock_id: The unique identifier for the stock.
@@ -238,6 +286,8 @@ class MatchingEngine:
             event_time: Deterministic UTC event timestamp.
             trades_serialised: True when ``trades`` has already been normalised
                 to string fields for Redis/Kafka publishing.
+            should_continue: Optional ownership check revalidated before each
+                chunk send.
         """
         resolved_time = event_time if event_time is not None else datetime.now(UTC)
         serialised_trades = (
@@ -256,29 +306,14 @@ class MatchingEngine:
         )
         message_key = stock_id.bytes
         for encoded_payload in payloads:
+            if not self._is_book_owned(stock_id, order_book, should_continue):
+                raise FencedWriteError(
+                    f"Partition ownership lost before publishing market data "
+                    f"for stock {stock_id}"
+                )
             await self.producer.send_and_wait(
                 "market-data", encoded_payload, key=message_key
             )
-
-        # Record analytics using the order book's O(1) top-of-book prices and
-        # incrementally maintained bid/ask depths.
-        await self.analytics.record_state_from_order_book(
-            stock_id=stock_id,
-            last_trade_price=(
-                Decimal(serialised_trades[-1]["price"]) if serialised_trades else None
-            ),
-            last_trade_quantity=(
-                Decimal(serialised_trades[-1]["quantity"])
-                if serialised_trades
-                else None
-            ),
-            trades=serialised_trades,
-            sequence_number=order_book.delta_buffer.current_sequence,
-            best_bid=order_book.best_bid,
-            best_ask=order_book.best_ask,
-            bid_depth=order_book.total_bid_depth,
-            ask_depth=order_book.total_ask_depth,
-        )
 
     @staticmethod
     def _parse_event_time(raw_value: Any) -> datetime:
@@ -316,14 +351,13 @@ class MatchingEngine:
         bounded recent trades, sequence watermark, and latest analytics depth
         snapshot for every recovered stock, even if Redis started empty. When a
         multicast publisher is configured, also seeds recovered per-symbol
-        sequence numbers. Acquires a monotonic per-stock fencing token before
-        each write so delayed writes from a revoked consumer cannot overwrite a
-        newer owner's Redis state.
+        sequence numbers. Uses the assignment-bound ownership epoch so delayed
+        writes from a revoked consumer cannot overwrite a newer owner's Redis
+        state or advance the fence token.
 
         Args:
-            should_continue: Optional callback checked before each Redis write
-                and multicast seed to abort immediately on partition
-                revocation.
+            should_continue: Optional callback checked before and after each
+                Redis write to abort immediately on partition revocation.
 
         Returns:
             True if every owned stock synced without revocation or fencing
@@ -332,10 +366,7 @@ class MatchingEngine:
         for stock_id, order_book in list(self.order_books.items()):
             if not self._is_book_owned(stock_id, order_book, should_continue):
                 return False
-            fence_key = order_book_cache.get_fence_key(stock_id)
-            fence_token = await order_book_cache.acquire_fence_token(fence_key)
-            if not self._is_book_owned(stock_id, order_book, should_continue):
-                return False
+            fence_key, fence_token = self._get_fence_args(stock_id)
             current_sequence = order_book.delta_buffer.current_sequence
             recent_trades = list(order_book.recent_trades)
             applied = await order_book_cache.replace_order_book_and_deltas(
@@ -350,12 +381,10 @@ class MatchingEngine:
             if applied is False or not self._is_book_owned(
                 stock_id, order_book, should_continue
             ):
-                self._stock_fence_tokens.pop(stock_id, None)
                 return False
-            self._stock_fence_tokens[stock_id] = fence_token
             if current_sequence > 0:
                 last_trade = recent_trades[-1] if recent_trades else None
-                await self.analytics.record_state_from_order_book(
+                analytics_applied = await self.analytics.record_state_from_order_book(
                     stock_id=stock_id,
                     last_trade_price=(
                         Decimal(last_trade["price"]) if last_trade is not None else None
@@ -371,9 +400,13 @@ class MatchingEngine:
                     best_ask=order_book.best_ask,
                     bid_depth=order_book.total_bid_depth,
                     ask_depth=order_book.total_ask_depth,
+                    fence_key=fence_key,
+                    fence_token=fence_token,
                 )
-            if not self._is_book_owned(stock_id, order_book, should_continue):
-                return False
+                if analytics_applied is False or not self._is_book_owned(
+                    stock_id, order_book, should_continue
+                ):
+                    return False
             if self.multicast_publisher is not None and current_sequence > 0:
                 self.multicast_publisher.seed_sequence(
                     order_book.ticker, current_sequence
@@ -385,6 +418,7 @@ class MatchingEngine:
         cancel_message: dict[str, Any],
         *,
         publish: bool = True,
+        should_continue: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Cancel an order from the order book.
 
@@ -392,10 +426,15 @@ class MatchingEngine:
             cancel_message: Dictionary containing order_id and stock_id.
             publish: Whether to publish downstream Redis, Kafka, analytics,
                 and multicast side effects. Set to False during startup replay.
+            should_continue: Optional ownership check revalidated before and
+                after awaited Redis writes before emitting downstream updates.
 
         Returns:
             Dictionary with cancellation result.
         """
+        if publish and should_continue is not None and not should_continue():
+            raise FencedWriteError("Partition ownership lost before cancelling order")
+
         order_id = cancel_message["order_id"]
         stock_id = UUID(cancel_message["stock_id"])
         order_book = self.order_books.get(stock_id)
@@ -414,6 +453,12 @@ class MatchingEngine:
         if not publish:
             return {"success": True, "reason": "Order cancelled"}
 
+        if not self._is_book_owned(stock_id, order_book, should_continue):
+            raise FencedWriteError(
+                f"Partition ownership lost before writing cancel state "
+                f"for stock {stock_id}"
+            )
+
         # Update the order book cache atomically with its deltas and sequence
         # watermark so concurrent readers never observe a torn snapshot/seq.
         # Redis Pub/Sub and UDP multicast remain at-least-once on crash replay;
@@ -421,7 +466,7 @@ class MatchingEngine:
         deltas = order_book.last_deltas
         snapshot = order_book.get_full_snapshot()
         encoded_deltas = [orjson.dumps(delta.to_dict()) for delta in deltas]
-        fence_key, fence_token = await self._ensure_fence_token(stock_id)
+        fence_key, fence_token = self._get_fence_args(stock_id)
         applied = await order_book_cache.store_order_book_and_deltas(
             stock_id,
             snapshot,
@@ -430,18 +475,40 @@ class MatchingEngine:
             fence_key=fence_key,
             fence_token=fence_token,
         )
-        if applied is False:
-            self._stock_fence_tokens.pop(stock_id, None)
+        if applied is False or not self._is_book_owned(
+            stock_id, order_book, should_continue
+        ):
             raise FencedWriteError(
                 f"Fenced out writing cancel state for stock {stock_id} "
                 f"with stale token {fence_token}"
             )
+
+        analytics_applied = await self._record_analytics_state(
+            stock_id=stock_id,
+            order_book=order_book,
+            serialised_trades=[],
+            fence_key=fence_key,
+            fence_token=fence_token,
+        )
+        if analytics_applied is False or not self._is_book_owned(
+            stock_id, order_book, should_continue
+        ):
+            raise FencedWriteError(
+                f"Fenced out recording cancel analytics for stock {stock_id} "
+                f"with stale token {fence_token}"
+            )
+
         if deltas:
             await order_book_cache.publish_deltas(
                 order_book.ticker,
                 deltas,
                 encoded_deltas=encoded_deltas,
             )
+            if not self._is_book_owned(stock_id, order_book, should_continue):
+                raise FencedWriteError(
+                    f"Partition ownership lost after publishing cancel deltas "
+                    f"for stock {stock_id}"
+                )
             self._publish_deltas_to_multicast(deltas, encoded_deltas)
 
         # Publish market data update.
@@ -452,6 +519,7 @@ class MatchingEngine:
             [],  # No trades from the cancellation.
             order_updates=order_book.last_order_updates,
             event_time=cancel_time,
+            should_continue=should_continue,
         )
         return {"success": True, "reason": "Order cancelled"}
 
@@ -460,6 +528,7 @@ class MatchingEngine:
         order_message: dict[str, Any],
         *,
         publish: bool = True,
+        should_continue: Callable[[], bool] | None = None,
     ) -> None:
         """Process an incoming order message.
 
@@ -467,7 +536,12 @@ class MatchingEngine:
             order_message: The deserialised order message from Kafka.
             publish: Whether to publish downstream Redis, Kafka, analytics,
                 and multicast side effects. Set to False during startup replay.
+            should_continue: Optional ownership check revalidated before and
+                after awaited Redis writes before emitting downstream updates.
         """
+        if publish and should_continue is not None and not should_continue():
+            raise FencedWriteError("Partition ownership lost before processing order")
+
         stock_id = UUID(order_message["stock_id"])
         ticker = order_message["ticker"]
         order_book = self.order_books.get(stock_id)
@@ -499,6 +573,12 @@ class MatchingEngine:
         if not publish:
             return
 
+        if not self._is_book_owned(stock_id, order_book, should_continue):
+            raise FencedWriteError(
+                f"Partition ownership lost before writing order state "
+                f"for stock {stock_id}"
+            )
+
         # Cache the order book state atomically with its deltas and sequence
         # watermark so concurrent readers never observe a torn snapshot/seq.
         # Redis Pub/Sub and UDP multicast remain at-least-once on crash replay;
@@ -507,7 +587,7 @@ class MatchingEngine:
         snapshot = order_book.get_full_snapshot()
         encoded_deltas = [orjson.dumps(delta.to_dict()) for delta in deltas]
         serialised_trades = self._serialise_trades(trades, event_time) if trades else []
-        fence_key, fence_token = await self._ensure_fence_token(stock_id)
+        fence_key, fence_token = self._get_fence_args(stock_id)
         applied = await order_book_cache.store_order_book_and_deltas(
             stock_id,
             snapshot,
@@ -517,18 +597,40 @@ class MatchingEngine:
             fence_key=fence_key,
             fence_token=fence_token,
         )
-        if applied is False:
-            self._stock_fence_tokens.pop(stock_id, None)
+        if applied is False or not self._is_book_owned(
+            stock_id, order_book, should_continue
+        ):
             raise FencedWriteError(
                 f"Fenced out writing order state for stock {stock_id} "
                 f"with stale token {fence_token}"
             )
+
+        analytics_applied = await self._record_analytics_state(
+            stock_id=stock_id,
+            order_book=order_book,
+            serialised_trades=serialised_trades,
+            fence_key=fence_key,
+            fence_token=fence_token,
+        )
+        if analytics_applied is False or not self._is_book_owned(
+            stock_id, order_book, should_continue
+        ):
+            raise FencedWriteError(
+                f"Fenced out recording order analytics for stock {stock_id} "
+                f"with stale token {fence_token}"
+            )
+
         if deltas:
             await order_book_cache.publish_deltas(
                 ticker,
                 deltas,
                 encoded_deltas=encoded_deltas,
             )
+            if not self._is_book_owned(stock_id, order_book, should_continue):
+                raise FencedWriteError(
+                    f"Partition ownership lost after publishing order deltas "
+                    f"for stock {stock_id}"
+                )
             self._publish_deltas_to_multicast(deltas, encoded_deltas)
 
         # Always publish market data updates, even if no trades occurred.
@@ -540,4 +642,5 @@ class MatchingEngine:
             order_updates=order_book.last_order_updates,
             event_time=event_time,
             trades_serialised=True,
+            should_continue=should_continue,
         )

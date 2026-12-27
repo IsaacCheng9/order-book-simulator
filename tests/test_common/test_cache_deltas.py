@@ -980,6 +980,16 @@ async def test_fenced_replace_and_store_reject_stale_tokens_on_mock_redis():
     )
     assert stale_store is False
 
+    # Snapshot-only store (no new deltas) must also reject stale fencing tokens.
+    stale_snapshot_only = await order_book_cache.store_order_book_and_deltas(
+        stock_id,
+        stale_snapshot,
+        [],
+        fence_key=fence_key,
+        fence_token=t1,
+    )
+    assert stale_snapshot_only is False
+
     stored_book, stored_seq = await order_book_cache.get_order_book_with_sequence(
         stock_id
     )

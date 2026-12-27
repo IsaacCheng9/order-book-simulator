@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import InvalidOperation
@@ -46,6 +47,7 @@ logger = logging.getLogger(__name__)
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MAX_REPLAY_REBALANCE_ATTEMPTS = 3
 CACHE_SYNC_DRAIN_TIMEOUT_SECONDS = 5.0
+ASSIGNMENT_WAIT_TIMEOUT_SECONDS = 2.0
 
 # Exceptions that indicate the Kafka message cannot be parsed or does
 # not match the consumer envelope contract. These are skipped with
@@ -68,9 +70,9 @@ class _OrderRebalanceListener(ConsumerRebalanceListener):
     # aiokafka's abstract stub has no return annotation, but
     # GroupCoordinator._on_join_prepare explicitly awaits coroutine callbacks.
     async def on_partitions_revoked(self, revoked: Any) -> None:  # pyrefly: ignore[bad-override]
-        """Clear stale state and drain any active cache sync on revocation."""
+        """Clear stale state and drain active work on revocation."""
         self._order_consumer._handle_partitions_revoked(revoked)
-        await self._order_consumer._drain_cache_sync()
+        await self._order_consumer._drain_active_work()
 
     def on_partitions_assigned(self, assigned: Any) -> None:
         """Mark replay required so assigned partitions rebuild before live work."""
@@ -92,6 +94,7 @@ class OrderConsumer:
         heartbeat_interval_ms: int = 1000,
         on_ready: Callable[[], Awaitable[Any]] | None = None,
         cache_sync_drain_timeout_seconds: float = CACHE_SYNC_DRAIN_TIMEOUT_SECONDS,
+        assignment_wait_timeout_seconds: float = ASSIGNMENT_WAIT_TIMEOUT_SECONDS,
     ):
         """
         Creates a new order consumer.
@@ -108,9 +111,13 @@ class OrderConsumer:
             heartbeat_interval_ms: Kafka heartbeat interval in milliseconds.
             on_ready: Optional async hook invoked once startup replay completes
                 and before live consumption begins.
-            cache_sync_drain_timeout_seconds: Maximum seconds to wait for an
-                in-flight cache sync to finish during partition revocation.
+            cache_sync_drain_timeout_seconds: Maximum seconds to wait for
+                in-flight matching or cache sync work to drain on revocation.
+            assignment_wait_timeout_seconds: Maximum seconds to wait for
+                bounded ``getmany`` / assignment polls during replay.
         """
+        if assignment_wait_timeout_seconds <= 0:
+            raise ValueError("assignment_wait_timeout_seconds must be positive")
         self.consumer: AIOKafkaConsumer | None = None
         self.matching_engine = matching_engine
         self.bootstrap_servers = bootstrap_servers or os.getenv(
@@ -124,36 +131,100 @@ class OrderConsumer:
         self.heartbeat_interval_ms = heartbeat_interval_ms
         self.on_ready = on_ready
         self.cache_sync_drain_timeout_seconds = cache_sync_drain_timeout_seconds
+        self.assignment_wait_timeout_seconds = assignment_wait_timeout_seconds
         self._rebalance_generation: int = 0
         self._replayed_generation: int = -1
+        self._epoch_generation: int = -1
+        self._ownership_epoch: int | None = None
         self._assignment_ready: bool = True
         self._assignment_event: asyncio.Event = asyncio.Event()
         self._assignment_event.set()
-        self._cache_sync_idle: asyncio.Event = asyncio.Event()
-        self._cache_sync_idle.set()
-        self._cache_sync_task: asyncio.Task[Any] | None = None
+        self._active_work_idle: asyncio.Event = asyncio.Event()
+        self._active_work_idle.set()
+        self._active_work_task: asyncio.Task[Any] | None = None
+
+    def _get_group_fence_key(self) -> str:
+        """Return the fallback group-level Redis fencing key."""
+        return f"matcher:fence:group:{self.group_id}"
+
+    def _get_coordinator_generation(self) -> int | None:
+        """Return Kafka's cluster-monotonic coordinator generation if set."""
+        if self.consumer is None:
+            return None
+        coordinator = getattr(self.consumer, "_coordinator", None)
+        if coordinator is None:
+            return None
+        for attr in ("generation", "generation_id"):
+            value = getattr(coordinator, attr, None)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+        return None
+
+    def _set_engine_ownership_epoch(self, epoch: int | None) -> None:
+        """Propagate the active fencing epoch to the matching engine."""
+        self._ownership_epoch = epoch
+        setter = getattr(self.matching_engine, "set_ownership_epoch", None)
+        if callable(setter):
+            setter(epoch)
+        elif epoch is None:
+            clear_tokens = getattr(self.matching_engine, "clear_fence_tokens", None)
+            if callable(clear_tokens):
+                clear_tokens()
+
+    async def _ensure_assignment_epoch(self, target_generation: int) -> int | None:
+        """Establish one fencing epoch for target_generation without lazy INCR.
+
+        Prefers Kafka's cluster-monotonic coordinator generation directly when
+        available. Falls back to acquiring a group-level Redis token strictly
+        once per new local assignment generation for test doubles without a
+        coordinator.
+
+        Args:
+            target_generation: Local rebalance generation that must remain
+                active while establishing the epoch.
+
+        Returns:
+            The active positive fencing epoch, or None if ownership was lost.
+        """
+        if not self._is_generation_active(target_generation):
+            return None
+        coord_generation = self._get_coordinator_generation()
+        if coord_generation is not None:
+            self._epoch_generation = target_generation
+            self._set_engine_ownership_epoch(coord_generation)
+            return coord_generation
+        if (
+            self._epoch_generation == target_generation
+            and self._ownership_epoch is not None
+        ):
+            return self._ownership_epoch
+        token = await order_book_cache.acquire_fence_token(self._get_group_fence_key())
+        if not self._is_generation_active(target_generation):
+            return None
+        self._epoch_generation = target_generation
+        self._set_engine_ownership_epoch(token)
+        return token
 
     def _reset_engine_state(self) -> None:
-        """Clear in-memory order books and any cached Redis fencing tokens."""
+        """Clear in-memory order books and the active Redis fencing epoch."""
         self.matching_engine.order_books.clear()
-        clear_tokens = getattr(self.matching_engine, "clear_fence_tokens", None)
-        if callable(clear_tokens):
-            clear_tokens()
+        self._epoch_generation = -1
+        self._set_engine_ownership_epoch(None)
 
-    async def _drain_cache_sync(self) -> None:
-        """Wait briefly for any in-flight replay cache sync to finish."""
-        if self._cache_sync_idle.is_set():
+    async def _drain_active_work(self) -> None:
+        """Wait briefly for in-flight cache sync or live message work to end."""
+        if self._active_work_idle.is_set():
             return
-        if self._cache_sync_task is asyncio.current_task():
+        if self._active_work_task is asyncio.current_task():
             return
         try:
             await asyncio.wait_for(
-                self._cache_sync_idle.wait(),
+                self._active_work_idle.wait(),
                 timeout=self.cache_sync_drain_timeout_seconds,
             )
         except TimeoutError:
             logger.warning(
-                "Timed out waiting for in-flight cache sync to drain during "
+                "Timed out waiting for in-flight matching work to drain during "
                 "partition revocation; Redis fencing tokens will reject late "
                 "writes."
             )
@@ -183,6 +254,8 @@ class OrderConsumer:
         self._assignment_ready = False
         self._assignment_event.clear()
         self._rebalance_generation += 1
+        self._epoch_generation = -1
+        self._set_engine_ownership_epoch(None)
         if revoked:
             revoked_sorted = sorted(revoked, key=lambda tp: (tp.topic, tp.partition))
             logger.info(
@@ -195,6 +268,8 @@ class OrderConsumer:
         """Require committed-offset replay after a Kafka partition assignment."""
         assigned_sorted = sorted(assigned, key=lambda tp: (tp.topic, tp.partition))
         self._rebalance_generation += 1
+        self._epoch_generation = -1
+        self._set_engine_ownership_epoch(None)
         self._assignment_ready = bool(assigned_sorted)
         if self._assignment_ready:
             self._assignment_event.set()
@@ -327,6 +402,7 @@ class OrderConsumer:
         message: ConsumerRecord,
         *,
         publish: bool = True,
+        should_continue: Callable[[], bool] | None = None,
     ) -> None:
         """Process a single message from Kafka.
 
@@ -338,6 +414,8 @@ class OrderConsumer:
             message: The message received from Kafka.
             publish: Whether downstream side effects should be emitted.
                 Set to False during startup replay up to committed offsets.
+            should_continue: Optional ownership check forwarded to the
+                matching engine during live processing.
         """
         order_id: str | None = None
         message_type: str | None = None
@@ -377,7 +455,13 @@ class OrderConsumer:
                 ).isoformat()
             if publish:
                 logger.info(f"Processing cancellation: {order_id=}")
-                result = await self.matching_engine.cancel_order(order_data)
+                if should_continue is not None:
+                    result = await self.matching_engine.cancel_order(
+                        order_data,
+                        should_continue=should_continue,
+                    )
+                else:
+                    result = await self.matching_engine.cancel_order(order_data)
                 logger.info(f"Cancelled order {order_id=}: {result}")
             else:
                 await self.matching_engine.cancel_order(order_data, publish=False)
@@ -401,8 +485,18 @@ class OrderConsumer:
 
             start_process = datetime.now(UTC)
             try:
-                await self.matching_engine.process_order(order_data)
+                if should_continue is not None:
+                    await self.matching_engine.process_order(
+                        order_data,
+                        should_continue=should_continue,
+                    )
+                else:
+                    await self.matching_engine.process_order(order_data)
             except OrderRejectionError as exc:
+                if should_continue is not None and not should_continue():
+                    raise FencedWriteError(
+                        "Partition ownership lost before publishing rejected order"
+                    ) from exc
                 self._log_rejected_order(message, exc, order_id)
                 await self._publish_rejected_order(order_data, exc, gateway_time)
                 return
@@ -601,16 +695,20 @@ class OrderConsumer:
             # prefetched during assignment so fresh partitions never lose their
             # first batch.
             if not partitions or not self._is_assignment_ready():
+                deadline = time.monotonic() + self.assignment_wait_timeout_seconds
                 for _ in range(5):
                     if (
                         partitions
                         and not self._assignment_ready
                         and not self._is_reassignment_in_progress()
                     ):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
                         try:
                             await asyncio.wait_for(
                                 self._assignment_event.wait(),
-                                timeout=0.05,
+                                timeout=min(0.05, remaining),
                             )
                         except TimeoutError:
                             pass
@@ -620,7 +718,21 @@ class OrderConsumer:
                         )
                     if partitions and self._is_assignment_ready():
                         break
-                    prefetched = await self.consumer.getmany(timeout_ms=200)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    poll_timeout_ms = min(200, max(1, int(remaining * 1000)))
+                    try:
+                        prefetched = await asyncio.wait_for(
+                            self.consumer.getmany(timeout_ms=poll_timeout_ms),
+                            timeout=remaining,
+                        )
+                    except TimeoutError:
+                        partitions = sorted(
+                            self.consumer.assignment(),
+                            key=lambda tp: (tp.topic, tp.partition),
+                        )
+                        break
                     current_assignment = self.consumer.assignment()
                     if not self._is_reassignment_in_progress():
                         for tp, records in prefetched.items():
@@ -706,6 +818,22 @@ class OrderConsumer:
                         self._reset_engine_state()
                         continue
 
+            self._active_work_idle.clear()
+            self._active_work_task = asyncio.current_task()
+            try:
+                epoch = await self._ensure_assignment_epoch(target_generation)
+            finally:
+                self._active_work_task = None
+                self._active_work_idle.set()
+            if epoch is None or not self._is_generation_active(target_generation):
+                logger.info(
+                    "Kafka rebalance detected while establishing fencing epoch "
+                    f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
+                    "restarting replay."
+                )
+                self._reset_engine_state()
+                continue
+
             replay_targets: list[tuple[TopicPartition, int, int]] = []
             for tp in partitions:
                 committed_offset = committed_by_tp[tp]
@@ -722,6 +850,9 @@ class OrderConsumer:
 
             replayed_count = 0
             rebalance_interrupted = False
+            replay_poll_ms = min(
+                1000, max(1, int(self.assignment_wait_timeout_seconds * 1000))
+            )
             for tp, start_offset, target_offset in replay_targets:
                 if not self._is_generation_active(target_generation):
                     rebalance_interrupted = True
@@ -730,7 +861,16 @@ class OrderConsumer:
                 next_offset = start_offset
                 empty_polls = 0
                 while next_offset < target_offset:
-                    batches = await self.consumer.getmany(tp, timeout_ms=1000)
+                    try:
+                        batches = await asyncio.wait_for(
+                            self.consumer.getmany(tp, timeout_ms=replay_poll_ms),
+                            timeout=self.assignment_wait_timeout_seconds,
+                        )
+                    except TimeoutError:
+                        if not self._is_generation_active(target_generation):
+                            rebalance_interrupted = True
+                            break
+                        batches = {}
                     if not self._is_generation_active(target_generation):
                         rebalance_interrupted = True
                         break
@@ -789,8 +929,8 @@ class OrderConsumer:
                 self._reset_engine_state()
                 continue
 
-            self._cache_sync_idle.clear()
-            self._cache_sync_task = asyncio.current_task()
+            self._active_work_idle.clear()
+            self._active_work_task = asyncio.current_task()
             try:
                 synced = await self.matching_engine.sync_state_to_cache(
                     should_continue=(
@@ -800,16 +940,22 @@ class OrderConsumer:
                     )
                 )
             finally:
-                self._cache_sync_task = None
-                self._cache_sync_idle.set()
-            if synced is False or not self._is_generation_active(target_generation):
+                self._active_work_task = None
+                self._active_work_idle.set()
+            if not self._is_generation_active(target_generation):
                 logger.info(
-                    "Kafka rebalance or fencing conflict detected during replay "
-                    f"cache sync (attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
+                    "Kafka rebalance detected during replay cache sync "
+                    f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
                     "restarting replay."
                 )
                 self._reset_engine_state()
                 continue
+            if synced is False:
+                self._reset_engine_state()
+                raise FencedWriteError(
+                    "Replay cache sync was fenced out by a newer Redis owner "
+                    "without local partition revocation."
+                )
 
             self._replayed_generation = target_generation
             logger.info(
@@ -899,20 +1045,37 @@ class OrderConsumer:
                     self._reset_engine_state()
                     await self._replay_committed_orders()
                     continue
+                captured_generation = self._rebalance_generation
+                should_continue = lambda expected_generation=captured_generation: (
+                    self._is_generation_active(expected_generation)
+                )
+                fenced_during_rebalance = False
+                self._active_work_idle.clear()
+                self._active_work_task = asyncio.current_task()
                 try:
-                    await self._process_message(message)
+                    await self._process_message(
+                        message,
+                        should_continue=should_continue,
+                    )
                 except FencedWriteError:
-                    if (
-                        self._replayed_generation != self._rebalance_generation
-                        or not self._is_assignment_ready()
-                    ):
-                        self._reset_engine_state()
-                        await self._replay_committed_orders()
-                        continue
-                    raise
-                # Commit only after _process_message returns. Unexpected
-                # exceptions skip this and bubble up, so the message is
-                # reprocessed after the consumer restarts.
+                    if not self._is_generation_active(captured_generation):
+                        fenced_during_rebalance = True
+                    else:
+                        raise
+                finally:
+                    self._active_work_task = None
+                    self._active_work_idle.set()
+
+                if fenced_during_rebalance or not self._is_generation_active(
+                    captured_generation
+                ):
+                    self._reset_engine_state()
+                    await self._replay_committed_orders()
+                    continue
+
+                # Commit only after _process_message returns while ownership
+                # remains valid. Unexpected exceptions skip this and bubble up,
+                # so the message is reprocessed after the consumer restarts.
                 await self.consumer.commit()
         except Exception as e:
             logger.error(f"Error consuming messages: {e!s}")

@@ -1,13 +1,20 @@
+import shutil
+import subprocess
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
 from order_book_simulator.common.models import OrderBookState, OrderSide, OrderType
-from order_book_simulator.market_data.analytics import MarketDataAnalytics
+from order_book_simulator.market_data.analytics import (
+    _RECORD_STATE_ANALYTICS_LUA,
+    MarketDataAnalytics,
+)
 from order_book_simulator.matching.matching_engine import MatchingEngine
 from tests.conftest import create_price_level
 
@@ -950,3 +957,287 @@ async def test_record_state_from_order_book_with_precomputed_depths(
         "spread": None,
         "mid_price": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_fenced_record_state_rejects_stale_token_and_preserves_depth(
+    redis_stream_client,
+):
+    """Reject stale fencing tokens and prevent depth or sequence regression."""
+    stock_id = uuid4()
+    fence_key = f"matcher:fence:{stock_id}"
+    analytics = MarketDataAnalytics(redis_stream_client)
+
+    # Consumer 1 writes seq 1 (bid_depth=10) under fence token 1.
+    applied_1 = await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        trades=[],
+        sequence_number=1,
+        best_bid=Decimal("100.00"),
+        best_ask=Decimal("101.00"),
+        bid_depth=Decimal(10),
+        ask_depth=Decimal(5),
+        fence_key=fence_key,
+        fence_token=1,
+    )
+    assert applied_1 is True
+
+    # Consumer 2 advances fence to 2 and writes seq 2 (bid_depth=20).
+    applied_2 = await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        trades=[],
+        sequence_number=2,
+        best_bid=Decimal("100.00"),
+        best_ask=Decimal("101.00"),
+        bid_depth=Decimal(20),
+        ask_depth=Decimal(5),
+        fence_key=fence_key,
+        fence_token=2,
+    )
+    assert applied_2 is True
+
+    # Delayed Consumer 1 (token 1) cannot regress depth back to 10 or append seq 1.
+    stale_applied = await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        trades=[{"price": Decimal("100.00"), "quantity": Decimal(1)}],
+        sequence_number=1,
+        best_bid=Decimal("100.00"),
+        best_ask=Decimal("101.00"),
+        bid_depth=Decimal(10),
+        ask_depth=Decimal(5),
+        fence_key=fence_key,
+        fence_token=1,
+    )
+    assert stale_applied is False
+
+    depth = await analytics.get_market_depth(stock_id)
+    assert depth["bid_depth"] == Decimal(20)
+    entries = await redis_stream_client.xrange(
+        f"market_data:{stock_id}", min="-", max="+"
+    )
+    assert [fields["sequence_number"] for _, fields in entries] == ["1", "2"]
+    assert (
+        await redis_stream_client.xrange(
+            f"market_data_trades:{stock_id}", min="-", max="+"
+        )
+        == []
+    )
+
+    with pytest.raises(ValueError, match="fence_token is required"):
+        await analytics.record_state_from_order_book(
+            stock_id=stock_id, fence_key=fence_key
+        )
+    with pytest.raises(ValueError, match="fence_token must be positive"):
+        await analytics.record_state_from_order_book(
+            stock_id=stock_id, fence_key=fence_key, fence_token=0
+        )
+
+
+@pytest.mark.asyncio
+async def test_fenced_record_state_dispatches_lua_on_real_redis_subclass():
+    """Dispatch analytics stream writes through Lua eval on real Redis clients."""
+
+    class _FakeRealRedis(Redis):
+        def __init__(self) -> None:
+            self.eval_calls: list[tuple[Any, ...]] = []
+            self.return_values: list[int] = [1, 0]
+
+        async def get(self, name: Any) -> Any:
+            del name
+            return b"1"
+
+        async def xrange(
+            self,
+            name: Any,
+            min: Any = "-",
+            max: Any = "+",
+            count: int | None = None,
+        ) -> Any:
+            del name, min, max, count
+            return []
+
+        async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+            self.eval_calls.append((script, numkeys, keys_and_args))
+            return self.return_values.pop(0)
+
+    fake_redis = _FakeRealRedis()
+    analytics = MarketDataAnalytics(fake_redis)
+    stock_id = uuid4()
+    fence_key = f"matcher:fence:{stock_id}"
+
+    assert (
+        await analytics.record_state_from_order_book(
+            stock_id=stock_id,
+            trades=[{"price": Decimal("100.00"), "quantity": Decimal(5)}],
+            sequence_number=1,
+            best_bid=Decimal("100.00"),
+            best_ask=Decimal("101.00"),
+            bid_depth=Decimal(10),
+            ask_depth=Decimal(5),
+            fence_key=fence_key,
+            fence_token=2,
+        )
+        is True
+    )
+    assert (
+        await analytics.record_state_from_order_book(
+            stock_id=stock_id,
+            trades=[],
+            sequence_number=2,
+            best_bid=Decimal("100.00"),
+            best_ask=Decimal("101.00"),
+            bid_depth=Decimal(10),
+            ask_depth=Decimal(5),
+            fence_key=fence_key,
+            fence_token=1,
+        )
+        is False
+    )
+
+    assert len(fake_redis.eval_calls) == 2
+    assert fake_redis.eval_calls[0][0] == _RECORD_STATE_ANALYTICS_LUA
+    assert fake_redis.eval_calls[0][1] == 3
+    assert fake_redis.eval_calls[0][2][2] == fence_key
+    assert fake_redis.eval_calls[0][2][3] == 2
+    assert fake_redis.eval_calls[1][2][3] == 1
+
+
+@pytest.mark.skipif(shutil.which("luajit") is None, reason="luajit not installed")
+def test_analytics_lua_fencing_and_sequence_guards_with_luajit():
+    """Verify _RECORD_STATE_ANALYTICS_LUA atomically fences stale/regressing writes."""
+    harness = r"""
+local record_fn = assert(loadstring(arg[1]))
+
+local function make_redis(state)
+    local calls = {}
+    local r = {}
+    local next_id = 0
+    function r.call(cmd, ...)
+        local a = {...}
+        calls[#calls + 1] = {cmd, unpack(a)}
+        if cmd == 'GET' then
+            return state.kv[a[1]]
+        elseif cmd == 'SET' then
+            state.kv[a[1]] = a[2]
+            return 'OK'
+        elseif cmd == 'XREVRANGE' then
+            local s = state.streams[a[1]] or {}
+            if #s == 0 then return {} end
+            return {s[#s]}
+        elseif cmd == 'XADD' then
+            local key = a[1]
+            state.streams[key] = state.streams[key] or {}
+            -- Find '*' separator before field/value pairs.
+            local star_idx = nil
+            for i = 2, #a do
+                if a[i] == '*' then
+                    star_idx = i
+                    break
+                end
+            end
+            assert(star_idx ~= nil, 'XADD missing * id')
+            local fields = {}
+            for i = star_idx + 1, #a do
+                fields[#fields + 1] = a[i]
+            end
+            next_id = next_id + 1
+            local entry_id = tostring(1000 + next_id) .. '-0'
+            state.streams[key][#state.streams[key] + 1] = {entry_id, fields}
+            return entry_id
+        end
+        error('unexpected cmd: ' .. tostring(cmd))
+    end
+    return r, calls
+end
+
+local function has_write(calls)
+    for _, c in ipairs(calls) do
+        if c[1] == 'SET' or c[1] == 'XADD' then
+            return true
+        end
+    end
+    return false
+end
+
+local function get_field(entry, name)
+    local fields = entry[2]
+    for i = 1, #fields, 2 do
+        if fields[i] == name then
+            return fields[i + 1]
+        end
+    end
+    return nil
+end
+
+local state = {kv = {}, streams = {}}
+
+-- 1. Owner 1 writes seq 1 (bid_depth=10) with fence_token=1.
+redis, calls = make_redis(state)
+KEYS = {'market_data:s1', 'market_data_trades:s1', 'matcher:fence:s1'}
+ARGV = {
+    '1', '1', '1', '1000', '0', '', '2', '0',
+    'bid_depth', '10', 'sequence_number', '1',
+}
+assert(record_fn() == 1)
+assert(state.kv['matcher:fence:s1'] == '1')
+assert(#state.streams['market_data:s1'] == 1)
+
+-- 2. Owner 2 advances fence to 2 and writes seq 2 (bid_depth=20) with trade.
+redis, calls = make_redis(state)
+KEYS = {'market_data:s1', 'market_data_trades:s1', 'matcher:fence:s1'}
+ARGV = {
+    '2', '1', '2', '1000', '1', '0-0', '2', '2',
+    'bid_depth', '20', 'sequence_number', '2',
+    'trade_volume', '5', 'sequence_number', '2',
+}
+assert(record_fn() == 1)
+assert(state.kv['matcher:fence:s1'] == '2')
+assert(#state.streams['market_data:s1'] == 2)
+assert(#state.streams['market_data_trades:s1'] == 1)
+
+-- 3. Stale Owner 1 (token 1 < 2) attempting seq 1 (bid_depth=10) is rejected with 0 writes.
+redis, calls = make_redis(state)
+KEYS = {'market_data:s1', 'market_data_trades:s1', 'matcher:fence:s1'}
+ARGV = {
+    '1', '1', '1', '1000', '1', '0-0', '2', '2',
+    'bid_depth', '10', 'sequence_number', '1',
+    'trade_volume', '1', 'sequence_number', '1',
+}
+assert(record_fn() == 0, 'stale token must return 0')
+assert(not has_write(calls), 'stale token must issue zero writes')
+assert(#state.streams['market_data:s1'] == 2)
+assert(#state.streams['market_data_trades:s1'] == 1)
+local latest = state.streams['market_data:s1'][#state.streams['market_data:s1']]
+assert(get_field(latest, 'bid_depth') == '20')
+assert(get_field(latest, 'sequence_number') == '2')
+
+-- 4. Valid token (2) with regressing/duplicate seq 1 skips XADD and returns 1.
+redis, calls = make_redis(state)
+KEYS = {'market_data:s1', 'market_data_trades:s1', 'matcher:fence:s1'}
+ARGV = {
+    '2', '1', '1', '1000', '0', '', '2', '0',
+    'bid_depth', '10', 'sequence_number', '1',
+}
+assert(record_fn() == 1)
+assert(not has_write(calls), 'regressing sequence must not XADD')
+assert(#state.streams['market_data:s1'] == 2)
+
+-- 5. Valid token (3 > 2) advances fence even when sequence is already present, without XADD.
+redis, calls = make_redis(state)
+KEYS = {'market_data:s1', 'market_data_trades:s1', 'matcher:fence:s1'}
+ARGV = {
+    '3', '1', '2', '1000', '0', '', '2', '0',
+    'bid_depth', '20', 'sequence_number', '2',
+}
+assert(record_fn() == 1)
+assert(state.kv['matcher:fence:s1'] == '3')
+assert(#state.streams['market_data:s1'] == 2)
+"""
+    proc = subprocess.run(
+        ["luajit", "-", _RECORD_STATE_ANALYTICS_LUA],
+        input=harness,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"luajit failed: {proc.stderr or proc.stdout}"

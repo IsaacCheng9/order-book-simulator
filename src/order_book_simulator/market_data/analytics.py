@@ -12,6 +12,98 @@ from order_book_simulator.common.models import OrderBookState, PriceLevel
 
 DEFAULT_TRADE_STREAM_RETENTION = timedelta(hours=1)
 
+# Atomically enforce an optional monotonic fencing token, skip duplicate or
+# regressing sequence numbers, and append trade/depth stream entries in one
+# Redis round trip. Returns 0 when fenced out and 1 otherwise.
+_RECORD_STATE_ANALYTICS_LUA = """
+local stream_key = KEYS[1]
+local trade_stream_key = KEYS[2]
+local fence_key = KEYS[3] or ''
+
+local fence_token = tonumber(ARGV[1]) or 0
+local has_seq = tonumber(ARGV[2]) or 0
+local seq_num = tonumber(ARGV[3]) or 0
+local window_size = tonumber(ARGV[4])
+local has_trade = tonumber(ARGV[5]) or 0
+local min_trade_id = ARGV[6]
+local num_depth_pairs = tonumber(ARGV[7]) or 0
+local num_trade_pairs = tonumber(ARGV[8]) or 0
+
+if fence_token > 0 and fence_key ~= '' then
+    local current_fence = tonumber(redis.call('GET', fence_key)) or 0
+    if current_fence > fence_token then
+        return 0
+    end
+    if fence_token > current_fence then
+        redis.call('SET', fence_key, tostring(fence_token))
+    end
+end
+
+local function get_latest_seq(key)
+    local latest = redis.call('XREVRANGE', key, '+', '-', 'COUNT', 1)
+    if not latest or #latest == 0 then
+        return nil
+    end
+    local fields = latest[1][2]
+    if not fields then
+        return nil
+    end
+    for i = 1, #fields, 2 do
+        if fields[i] == 'sequence_number' and fields[i + 1] ~= '' then
+            return tonumber(fields[i + 1])
+        end
+    end
+    return nil
+end
+
+if has_seq == 1 then
+    local latest_depth_seq = get_latest_seq(stream_key)
+    if latest_depth_seq ~= nil and latest_depth_seq >= seq_num then
+        return 1
+    end
+end
+
+local depth_start = 9
+local depth_end = depth_start + (2 * num_depth_pairs) - 1
+
+if has_trade == 1 and num_trade_pairs > 0 then
+    local should_record_trade = true
+    if has_seq == 1 then
+        local latest_trade_seq = get_latest_seq(trade_stream_key)
+        if latest_trade_seq ~= nil and latest_trade_seq >= seq_num then
+            should_record_trade = false
+        end
+    end
+    if should_record_trade then
+        local trade_start = depth_end + 1
+        local trade_end = trade_start + (2 * num_trade_pairs) - 1
+        redis.call(
+            'XADD',
+            trade_stream_key,
+            'MINID',
+            '~',
+            min_trade_id,
+            '*',
+            unpack(ARGV, trade_start, trade_end)
+        )
+    end
+end
+
+if num_depth_pairs > 0 then
+    redis.call(
+        'XADD',
+        stream_key,
+        'MAXLEN',
+        '~',
+        window_size,
+        '*',
+        unpack(ARGV, depth_start, depth_end)
+    )
+end
+
+return 1
+"""
+
 
 class MarketDataAnalytics:
     """
@@ -119,6 +211,42 @@ class MarketDataAnalytics:
             approximate=True,
         )
 
+    @staticmethod
+    def _resolve_fence(
+        stock_id: UUID,
+        fence_key: str | None,
+        fence_token: int | None,
+    ) -> tuple[str | None, int | None]:
+        """Validate and normalise optional fencing arguments for analytics.
+
+        Args:
+            stock_id: Unique identifier of the stock used to derive a default
+                fence key when only ``fence_token`` is supplied.
+            fence_key: Optional explicit Redis fencing key.
+            fence_token: Optional positive monotonic fencing token.
+
+        Returns:
+            A ``(fence_key, fence_token)`` pair, or ``(None, None)`` when
+            unfenced.
+
+        Raises:
+            ValueError: If ``fence_key`` is given without ``fence_token`` or if
+                ``fence_token`` is not a positive integer.
+        """
+        if fence_key is None and fence_token is None:
+            return None, None
+        if fence_token is None:
+            raise ValueError("fence_token is required when fence_key is provided")
+        if isinstance(fence_token, bool) or fence_token <= 0:
+            raise ValueError("fence_token must be positive")
+        resolved_key = fence_key or f"matcher:fence:{stock_id}"
+        return resolved_key, fence_token
+
+    async def _get_current_fence(self, fence_key: str) -> int:
+        """Read the current numeric fencing token stored at fence_key."""
+        raw_fence = await self.redis.get(fence_key)
+        return int(raw_fence) if raw_fence else 0
+
     async def record_state_from_order_book(
         self,
         stock_id: UUID,
@@ -133,12 +261,16 @@ class MarketDataAnalytics:
         best_ask: Decimal | None = None,
         bid_depth: Decimal | None = None,
         ask_depth: Decimal | None = None,
-    ) -> None:
+        fence_key: str | None = None,
+        fence_token: int | None = None,
+    ) -> bool:
         """Record order book state to Redis Stream using actual PriceLevels.
 
         When sequence_number is supplied, skip appending if the latest stream
         entry already recorded that sequence number or a newer one so crash
-        replay of an uncommitted Kafka offset does not duplicate entries.
+        replay of an uncommitted Kafka offset does not duplicate entries or
+        regress depth. When fence_key/fence_token are supplied, enforce the
+        monotonic fencing token atomically with the stream write.
 
         Callers that track running depths and top-of-book prices on OrderBook
         can pass ``best_bid``, ``best_ask``, ``bid_depth``, and ``ask_depth``
@@ -156,12 +288,19 @@ class MarketDataAnalytics:
             best_ask: Optional precomputed best ask price.
             bid_depth: Optional precomputed total bid depth.
             ask_depth: Optional precomputed total ask depth.
+            fence_key: Optional Redis key storing the active fencing token.
+            fence_token: Optional positive monotonic fencing token required to
+                be at least the value stored at ``fence_key``.
+
+        Returns:
+            True if the update was applied or already superseded under a valid
+            fence, or False if rejected by a newer fencing token.
         """
+        resolved_fence_key, resolved_fence_token = self._resolve_fence(
+            stock_id, fence_key, fence_token
+        )
         stream_key = self._get_stream_key(stock_id)
-        if sequence_number is not None:
-            latest_seq = await self._get_latest_sequence_number(stream_key)
-            if latest_seq is not None and latest_seq >= sequence_number:
-                return
+        trade_stream_key = self._get_trade_stream_key(stock_id)
 
         if bid_depth is not None:
             resolved_bid_depth = bid_depth
@@ -223,7 +362,19 @@ class MarketDataAnalytics:
             trade_volume = last_trade_quantity
 
         now = datetime.now(UTC)
-        await self._migrate_legacy_trades(stock_id, now)
+        if stock_id not in self._migrated_legacy_stocks:
+            if resolved_fence_key is not None and resolved_fence_token is not None:
+                current_fence = await self._get_current_fence(resolved_fence_key)
+                if current_fence > resolved_fence_token:
+                    return False
+            migrated = await self._migrate_legacy_trades(
+                stock_id,
+                now,
+                fence_key=resolved_fence_key,
+                fence_token=resolved_fence_token,
+            )
+            if not migrated:
+                return False
 
         market_data: dict[str, Any] = {
             "timestamp": now.isoformat(),
@@ -252,10 +403,83 @@ class MarketDataAnalytics:
         if sequence_number is not None:
             market_data["sequence_number"] = str(sequence_number)
 
+        trade_data: dict[str, Any] | None = None
+        min_trade_id = ""
+        if trade_volume > 0:
+            trade_data = {
+                "timestamp": now.isoformat(),
+                "trade_notional": str(trade_notional),
+                "trade_volume": str(trade_volume),
+                "last_trade_price": str(last_trade_price)
+                if last_trade_price is not None
+                else "",
+                "last_trade_quantity": str(last_trade_quantity)
+                if last_trade_quantity is not None
+                else "",
+            }
+            if sequence_number is not None:
+                trade_data["sequence_number"] = str(sequence_number)
+            min_trade_ms = max(0, int((now - self._trade_retention).timestamp() * 1000))
+            min_trade_id = f"{min_trade_ms}-0"
+
+        # Real Redis: enforce fencing, sequence monotonicity, and stream XADDs
+        # atomically in a single server-side Lua script.
+        if isinstance(self.redis, Redis):
+            keys: list[str] = [stream_key, trade_stream_key]
+            token_arg = 0
+            if resolved_fence_key is not None and resolved_fence_token is not None:
+                keys.append(resolved_fence_key)
+                token_arg = resolved_fence_token
+            args: list[Any] = [
+                token_arg,
+                1 if sequence_number is not None else 0,
+                sequence_number if sequence_number is not None else 0,
+                self._window_size,
+                1 if trade_data is not None else 0,
+                min_trade_id,
+                len(market_data),
+                len(trade_data) if trade_data is not None else 0,
+            ]
+            for field, value in market_data.items():
+                args.append(field)
+                args.append(value)
+            if trade_data is not None:
+                for field, value in trade_data.items():
+                    args.append(field)
+                    args.append(value)
+            applied = await self.redis.eval(  # pyrefly: ignore[not-async]
+                _RECORD_STATE_ANALYTICS_LUA,
+                len(keys),
+                *keys,
+                *args,
+            )
+            return bool(applied)
+
+        # Non-Redis test double path: enforce fence and sequence guards right
+        # before each stream append so suspended coroutines cannot regress
+        # state after a successor advances the fence or sequence watermark.
+        latest_depth_seq = (
+            await self._get_latest_sequence_number(stream_key)
+            if sequence_number is not None
+            else None
+        )
+        if resolved_fence_key is not None and resolved_fence_token is not None:
+            current_fence = await self._get_current_fence(resolved_fence_key)
+            if current_fence > resolved_fence_token:
+                return False
+            if resolved_fence_token > current_fence:
+                await self.redis.set(resolved_fence_key, resolved_fence_token)
+
+        if (
+            sequence_number is not None
+            and latest_depth_seq is not None
+            and latest_depth_seq >= sequence_number
+        ):
+            return True
+
         # Write trades to a dedicated age-trimmed stream so high-frequency
         # non-trade depth updates never evict trades needed by VWAP windows.
-        if trade_volume > 0:
-            trade_stream_key = self._get_trade_stream_key(stock_id)
+        if trade_data is not None:
             should_record_trade = True
             if sequence_number is not None:
                 latest_trade_seq = await self._get_latest_sequence_number(
@@ -264,28 +488,28 @@ class MarketDataAnalytics:
                 if latest_trade_seq is not None and latest_trade_seq >= sequence_number:
                     should_record_trade = False
             if should_record_trade:
-                trade_data: dict[str, Any] = {
-                    "timestamp": now.isoformat(),
-                    "trade_notional": str(trade_notional),
-                    "trade_volume": str(trade_volume),
-                    "last_trade_price": str(last_trade_price)
-                    if last_trade_price is not None
-                    else "",
-                    "last_trade_quantity": str(last_trade_quantity)
-                    if last_trade_quantity is not None
-                    else "",
-                }
-                if sequence_number is not None:
-                    trade_data["sequence_number"] = str(sequence_number)
-                min_trade_ms = max(
-                    0, int((now - self._trade_retention).timestamp() * 1000)
-                )
+                if resolved_fence_key is not None and resolved_fence_token is not None:
+                    current_fence = await self._get_current_fence(resolved_fence_key)
+                    if current_fence > resolved_fence_token:
+                        return False
                 await self.redis.xadd(
                     trade_stream_key,
                     cast(dict[FieldT, EncodableT], trade_data),
-                    minid=f"{min_trade_ms}-0",
+                    minid=min_trade_id,
                     approximate=True,
                 )
+            if sequence_number is not None:
+                latest_depth_seq = await self._get_latest_sequence_number(stream_key)
+            if resolved_fence_key is not None and resolved_fence_token is not None:
+                current_fence = await self._get_current_fence(resolved_fence_key)
+                if current_fence > resolved_fence_token:
+                    return False
+            if (
+                sequence_number is not None
+                and latest_depth_seq is not None
+                and latest_depth_seq >= sequence_number
+            ):
+                return True
 
         await self.redis.xadd(
             stream_key,
@@ -293,6 +517,7 @@ class MarketDataAnalytics:
             maxlen=self._window_size,
             approximate=True,
         )
+        return True
 
     async def get_vwap(self, stock_id: UUID, window: timedelta) -> Decimal | None:
         """
@@ -371,7 +596,14 @@ class MarketDataAnalytics:
 
         return total_notional / total_volume
 
-    async def _migrate_legacy_trades(self, stock_id: UUID, now: datetime) -> None:
+    async def _migrate_legacy_trades(
+        self,
+        stock_id: UUID,
+        now: datetime,
+        *,
+        fence_key: str | None = None,
+        fence_token: int | None = None,
+    ) -> bool:
         """Copy unmirrored in-retention legacy trades into the trade stream.
 
         Runs once per stock per analytics instance before new depth writes trim
@@ -380,9 +612,15 @@ class MarketDataAnalytics:
         Args:
             stock_id: Unique identifier of the stock.
             now: Current UTC timestamp used to bound trade retention.
+            fence_key: Optional Redis key storing the active fencing token.
+            fence_token: Optional positive monotonic fencing token.
+
+        Returns:
+            True if migration completed or was unnecessary, or False if fenced
+            out before writing migrated entries.
         """
         if stock_id in self._migrated_legacy_stocks:
-            return
+            return True
 
         stream_key = self._get_stream_key(stock_id)
         min_trade_ms = max(0, int((now - self._trade_retention).timestamp() * 1000))
@@ -409,7 +647,7 @@ class MarketDataAnalytics:
 
         if not legacy_trades:
             self._migrated_legacy_stocks.add(stock_id)
-            return
+            return True
 
         legacy_trades.sort(key=lambda item: item[1])
         trade_stream_key = self._get_trade_stream_key(stock_id)
@@ -439,6 +677,10 @@ class MarketDataAnalytics:
         for legacy_id, parsed_id, fields, trade_notional, trade_volume in legacy_trades:
             if legacy_id in existing_legacy_ids:
                 continue
+            if fence_key is not None and fence_token is not None:
+                current_fence = await self._get_current_fence(fence_key)
+                if current_fence > fence_token:
+                    return False
             _, ts_raw = self._read_stream_field(fields, "timestamp")
             _, last_price_raw = self._read_stream_field(fields, "last_trade_price")
             _, last_qty_raw = self._read_stream_field(fields, "last_trade_quantity")
@@ -497,6 +739,7 @@ class MarketDataAnalytics:
             existing_legacy_ids.add(legacy_id)
 
         self._migrated_legacy_stocks.add(stock_id)
+        return True
 
     @staticmethod
     def _decode_stream_id(entry_id: Any) -> str:
