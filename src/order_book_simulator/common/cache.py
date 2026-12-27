@@ -1,7 +1,6 @@
 import inspect
 import logging
 import os
-from dataclasses import asdict
 from typing import Any
 from uuid import UUID
 
@@ -261,9 +260,9 @@ class OrderBookCache:
         if not new_deltas:
             return
 
-        # Convert each unseen Delta to a dict.
+        # Convert each unseen Delta to JSON bytes once.
         serialised_deltas: list[bytes] = [
-            orjson.dumps(asdict(delta), default=str) for delta in new_deltas
+            orjson.dumps(delta.to_dict()) for delta in new_deltas
         ]
         # Store the deltas and sequence watermark atomically in Redis.
         deltas_key = self._get_deltas_key(stock_id)
@@ -285,6 +284,8 @@ class OrderBookCache:
         stock_id: UUID,
         snapshot: dict[str, Any],
         deltas: list[Delta],
+        *,
+        encoded_deltas: list[bytes] | None = None,
     ) -> None:
         """Atomically persist an order book snapshot, unseen deltas, and seq.
 
@@ -297,24 +298,33 @@ class OrderBookCache:
             stock_id: The stock ID.
             snapshot: The order book snapshot to store.
             deltas: Deltas emitted by the matching step.
+            encoded_deltas: Optional pre-encoded JSON bytes aligned 1:1 with
+                ``deltas``.
         """
         book_key = self._get_order_book_key(stock_id)
         serialised_snapshot = orjson.dumps(snapshot, default=str)
 
         new_deltas: list[Delta] = []
+        serialised_deltas: list[bytes] = []
         if deltas:
             current_seq = await self.get_current_delta_sequence_number(stock_id)
-            new_deltas = [
-                delta for delta in deltas if delta.sequence_number > current_seq
-            ]
+            if encoded_deltas is not None and len(encoded_deltas) == len(deltas):
+                for delta, raw_delta in zip(deltas, encoded_deltas, strict=True):
+                    if delta.sequence_number > current_seq:
+                        new_deltas.append(delta)
+                        serialised_deltas.append(raw_delta)
+            else:
+                new_deltas = [
+                    delta for delta in deltas if delta.sequence_number > current_seq
+                ]
+                serialised_deltas = [
+                    orjson.dumps(delta.to_dict()) for delta in new_deltas
+                ]
 
         if not new_deltas:
             await self.redis.set(book_key, serialised_snapshot)
             return
 
-        serialised_deltas: list[bytes] = [
-            orjson.dumps(asdict(delta), default=str) for delta in new_deltas
-        ]
         deltas_key = self._get_deltas_key(stock_id)
         seq_key = self._get_delta_seq_key(stock_id)
         latest_seq = new_deltas[-1].sequence_number
@@ -351,9 +361,7 @@ class OrderBookCache:
         seq_key = self._get_delta_seq_key(stock_id)
         serialised_snapshot = orjson.dumps(snapshot, default=str)
         bounded_deltas = deltas[-MAX_DELTA_HISTORY:] if MAX_DELTA_HISTORY > 0 else []
-        serialised_deltas = [
-            orjson.dumps(asdict(delta), default=str) for delta in bounded_deltas
-        ]
+        serialised_deltas = [orjson.dumps(delta.to_dict()) for delta in bounded_deltas]
         if hasattr(self.redis, "pipeline"):
             async with self.redis.pipeline(transaction=True) as pipe:
                 pipe.set(book_key, serialised_snapshot)
@@ -385,9 +393,7 @@ class OrderBookCache:
         deltas_key = self._get_deltas_key(stock_id)
         seq_key = self._get_delta_seq_key(stock_id)
         bounded_deltas = deltas[-MAX_DELTA_HISTORY:] if MAX_DELTA_HISTORY > 0 else []
-        serialised_deltas = [
-            orjson.dumps(asdict(delta), default=str) for delta in bounded_deltas
-        ]
+        serialised_deltas = [orjson.dumps(delta.to_dict()) for delta in bounded_deltas]
         if hasattr(self.redis, "pipeline"):
             async with self.redis.pipeline(transaction=True) as pipe:
                 pipe.delete(deltas_key)
@@ -401,16 +407,27 @@ class OrderBookCache:
                 await self.redis.rpush(deltas_key, *serialised_deltas)  # pyrefly: ignore[not-async]
             await self.redis.set(seq_key, current_sequence)
 
-    async def publish_deltas(self, ticker: str, deltas: list[Delta]) -> None:
+    async def publish_deltas(
+        self,
+        ticker: str,
+        deltas: list[Delta],
+        *,
+        encoded_deltas: list[bytes] | None = None,
+    ) -> None:
         """
         Publishes deltas to the WebSocket channel for the given ticker.
 
         Args:
             ticker: The ticker to publish the deltas to.
             deltas: The list of deltas to publish.
+            encoded_deltas: Optional pre-encoded JSON bytes aligned 1:1 with
+                ``deltas``.
         """
         channel = f"ws:deltas:{ticker}"
-        payload = orjson.dumps([asdict(delta) for delta in deltas], default=str)
+        if encoded_deltas is not None and len(encoded_deltas) == len(deltas):
+            payload = b"[" + b",".join(encoded_deltas) + b"]"
+        else:
+            payload = orjson.dumps([delta.to_dict() for delta in deltas])
         await self.redis.publish(channel, payload)
 
     async def get_deltas_since(

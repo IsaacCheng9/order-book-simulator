@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import TypedDict
+from typing import Any, TypedDict
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
@@ -132,10 +132,35 @@ class PriceLevel:
 
     price: Decimal
     orders: dict[UUID, OrderBookEntry] = field(default_factory=dict)
+    total_quantity: Decimal = Decimal(0)
+
+    def __post_init__(self) -> None:
+        if self.orders and self.total_quantity == Decimal(0):
+            self.total_quantity = sum(
+                (order.quantity for order in self.orders.values()),
+                Decimal(0),
+            )
+
+    def add_order(self, order: OrderBookEntry) -> None:
+        """Add an order to this level and increment total_quantity."""
+        self.orders[order.id] = order
+        self.total_quantity += order.quantity
+
+    def reduce_quantity(self, amount: Decimal) -> None:
+        """Subtract matched quantity from total_quantity."""
+        self.total_quantity -= amount
+
+    def remove_order(self, order_id: UUID) -> OrderBookEntry | None:
+        """Remove an order from this level and subtract its remaining qty."""
+        order = self.orders.pop(order_id, None)
+        if order is not None:
+            self.total_quantity -= order.quantity
+        return order
 
     @property
     def quantity(self) -> Decimal:
-        return Decimal(sum(order.quantity for order in self.orders.values()))
+        """Return aggregated resting quantity at this price level in O(1)."""
+        return self.total_quantity
 
     @property
     def order_count(self) -> int:
@@ -173,3 +198,17 @@ class Delta:
     order_count: int | None = None
     # Only present for TRADE deltas.
     trade_id: UUID | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialise this delta directly into a JSON-ready dictionary."""
+        return {
+            "sequence_number": self.sequence_number,
+            "timestamp": self.timestamp,
+            "delta_type": self.delta_type.value,
+            "ticker": self.ticker,
+            "side": self.side.value if self.side is not None else None,
+            "price": str(self.price),
+            "quantity": str(self.quantity),
+            "order_count": self.order_count,
+            "trade_id": str(self.trade_id) if self.trade_id is not None else None,
+        }

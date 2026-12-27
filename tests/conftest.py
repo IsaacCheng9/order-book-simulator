@@ -473,5 +473,5 @@ def create_price_level(price: Decimal, quantity: Decimal) -> PriceLevel:
         price=price,
         entry_time=0,
     )
-    level.orders[dummy_order.id] = dummy_order
+    level.add_order(dummy_order)
     return level

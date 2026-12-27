@@ -348,9 +348,12 @@ async def test_crash_and_restart_matches_uninterrupted_run(
     original_record_analytics = crash_analytics.record_state_from_order_book
 
     async def failing_store_book_and_deltas(
-        stock_id: UUID, snapshot: dict[str, Any], deltas: list[Any]
+        stock_id: UUID,
+        snapshot: dict[str, Any],
+        deltas: list[Any],
+        **kwargs: Any,
     ) -> None:
-        await original_store_book_and_deltas(stock_id, snapshot, deltas)
+        await original_store_book_and_deltas(stock_id, snapshot, deltas, **kwargs)
         if stock_id == aapl_id:
             aapl_calls["store_order_book_and_deltas"] += 1
             if (

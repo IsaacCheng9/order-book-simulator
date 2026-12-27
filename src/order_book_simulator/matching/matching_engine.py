@@ -1,6 +1,5 @@
 import logging
 from collections.abc import Callable
-from dataclasses import asdict
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -136,20 +135,31 @@ class MatchingEngine:
         self.analytics: MarketDataAnalytics = analytics
         self.multicast_publisher: MulticastPublisher | None = multicast_publisher
 
-    def _publish_deltas_to_multicast(self, deltas: list[Delta]) -> None:
+    def _publish_deltas_to_multicast(
+        self,
+        deltas: list[Delta],
+        encoded_deltas: list[bytes] | None = None,
+    ) -> None:
         """Publish deltas to the multicast group without failing order matching.
 
         Args:
             deltas: The list of deltas to publish.
+            encoded_deltas: Optional pre-encoded JSON bytes aligned 1:1 with
+                ``deltas``.
         """
         if not self.multicast_publisher:
             return
-        for delta in deltas:
+        payloads = (
+            encoded_deltas
+            if encoded_deltas is not None and len(encoded_deltas) == len(deltas)
+            else [orjson.dumps(delta.to_dict()) for delta in deltas]
+        )
+        for delta, encoded_delta in zip(deltas, payloads, strict=True):
             try:
                 self.multicast_publisher.send(
                     delta.ticker,
                     delta.sequence_number,
-                    orjson.dumps(asdict(delta), default=str),
+                    encoded_delta,
                 )
             except OSError as exc:
                 logger.warning(
@@ -208,17 +218,18 @@ class MatchingEngine:
         for encoded_payload in payloads:
             await self.producer.send_and_wait("market-data", encoded_payload)
 
-        # Record analytics using the actual order book price levels (not the
-        # serialised snapshot) so we have proper PriceLevel objects with
-        # computed quantities.
+        # Record analytics using the order book's O(1) top-of-book prices and
+        # incrementally maintained bid/ask depths.
         await self.analytics.record_state_from_order_book(
             stock_id=stock_id,
-            bid_levels=list(order_book.bid_levels.values()),
-            ask_levels=list(order_book.ask_levels.values()),
             last_trade_price=Decimal(trades[-1]["price"]) if trades else None,
             last_trade_quantity=Decimal(trades[-1]["quantity"]) if trades else None,
             trades=trades,
             sequence_number=order_book.delta_buffer.current_sequence,
+            best_bid=order_book.best_bid,
+            best_ask=order_book.best_ask,
+            bid_depth=order_book.total_bid_depth,
+            ask_depth=order_book.total_ask_depth,
         )
 
     @staticmethod
@@ -312,12 +323,21 @@ class MatchingEngine:
         # Redis Pub/Sub and UDP multicast remain at-least-once on crash replay;
         # clients deduplicate by sequence number.
         deltas = order_book.last_deltas
+        snapshot = order_book.get_full_snapshot()
+        encoded_deltas = [orjson.dumps(delta.to_dict()) for delta in deltas]
         await order_book_cache.store_order_book_and_deltas(
-            stock_id, order_book.get_full_snapshot(), deltas
+            stock_id,
+            snapshot,
+            deltas,
+            encoded_deltas=encoded_deltas,
         )
         if deltas:
-            await order_book_cache.publish_deltas(order_book.ticker, deltas)
-            self._publish_deltas_to_multicast(deltas)
+            await order_book_cache.publish_deltas(
+                order_book.ticker,
+                deltas,
+                encoded_deltas=encoded_deltas,
+            )
+            self._publish_deltas_to_multicast(deltas, encoded_deltas)
 
         # Publish market data update.
         await self._publish_market_data(
@@ -371,12 +391,21 @@ class MatchingEngine:
         # Redis Pub/Sub and UDP multicast remain at-least-once on crash replay;
         # clients deduplicate by sequence number.
         deltas = order_book.last_deltas
+        snapshot = order_book.get_full_snapshot()
+        encoded_deltas = [orjson.dumps(delta.to_dict()) for delta in deltas]
         await order_book_cache.store_order_book_and_deltas(
-            stock_id, order_book.get_full_snapshot(), deltas
+            stock_id,
+            snapshot,
+            deltas,
+            encoded_deltas=encoded_deltas,
         )
         if deltas:
-            await order_book_cache.publish_deltas(ticker, deltas)
-            self._publish_deltas_to_multicast(deltas)
+            await order_book_cache.publish_deltas(
+                ticker,
+                deltas,
+                encoded_deltas=encoded_deltas,
+            )
+            self._publish_deltas_to_multicast(deltas, encoded_deltas)
 
         # Always publish market data updates, even if no trades occurred.
         await self._publish_market_data(

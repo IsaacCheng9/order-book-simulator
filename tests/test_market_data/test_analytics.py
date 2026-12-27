@@ -898,3 +898,55 @@ async def test_migrated_legacy_trade_expires_by_original_timestamp_when_newer_ex
         f"market_data_trades:{stock_id}", min="-", max="+"
     )
     assert len(trade_entries_after) == 2
+
+
+@pytest.mark.asyncio
+async def test_record_state_from_order_book_with_precomputed_depths(
+    redis_stream_client,
+):
+    """Record identical depth/spread/mid_price using O(1) precomputed stats."""
+    stock_id = uuid4()
+    analytics = MarketDataAnalytics(redis_stream_client)
+
+    await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        last_trade_price=Decimal("100.50"),
+        last_trade_quantity=Decimal(5),
+        trades=[{"price": Decimal("100.50"), "quantity": Decimal(5)}],
+        sequence_number=1,
+        best_bid=Decimal("100.00"),
+        best_ask=Decimal("101.00"),
+        bid_depth=Decimal("25.5"),
+        ask_depth=Decimal("14.5"),
+    )
+
+    depth = await analytics.get_market_depth(stock_id)
+    assert depth == {
+        "bid_depth": Decimal("25.5"),
+        "ask_depth": Decimal("14.5"),
+        "spread": Decimal("1.00"),
+        "mid_price": Decimal("100.50"),
+    }
+    assert await analytics.get_vwap(stock_id, window=timedelta(minutes=5)) == Decimal(
+        "100.50"
+    )
+
+    # Empty book side with precomputed zero depth records empty spread/mid_price.
+    await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        last_trade_price=None,
+        last_trade_quantity=None,
+        trades=[],
+        sequence_number=2,
+        best_bid=None,
+        best_ask=Decimal("101.00"),
+        bid_depth=Decimal(0),
+        ask_depth=Decimal("14.5"),
+    )
+    depth_after = await analytics.get_market_depth(stock_id)
+    assert depth_after == {
+        "bid_depth": Decimal(0),
+        "ask_depth": Decimal("14.5"),
+        "spread": None,
+        "mid_price": None,
+    }

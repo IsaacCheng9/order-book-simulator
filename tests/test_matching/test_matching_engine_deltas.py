@@ -1,13 +1,20 @@
+from dataclasses import asdict
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, cast
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
+import orjson
 import pytest
 
 from order_book_simulator.common.cache import order_book_cache
-from order_book_simulator.common.models import MAX_DELTA_HISTORY, OrderSide, OrderType
+from order_book_simulator.common.models import (
+    MAX_DELTA_HISTORY,
+    Delta,
+    OrderSide,
+    OrderType,
+)
 from order_book_simulator.matching.matching_engine import MatchingEngine
 from order_book_simulator.matching.order_book import OrderBook
 from order_book_simulator.multicast.multicast_publisher import MulticastPublisher
@@ -146,9 +153,9 @@ async def test_cancel_order_publishes_on_order_book_ticker(
     published_channels: list[str] = []
     original_publish = order_book_cache.publish_deltas
 
-    async def spy_publish(ticker: str, deltas):
+    async def spy_publish(ticker: str, deltas, **kwargs: Any):
         published_channels.append(ticker)
-        await original_publish(ticker, deltas)
+        await original_publish(ticker, deltas, **kwargs)
 
     monkeypatch.setattr(order_book_cache, "publish_deltas", spy_publish)
 
@@ -192,9 +199,9 @@ async def test_large_sweep_above_delta_history_publishes_all_deltas(
     published_batches: list[list[Any]] = []
     original_publish = order_book_cache.publish_deltas
 
-    async def spy_publish(ticker: str, deltas):
+    async def spy_publish(ticker: str, deltas, **kwargs: Any):
         published_batches.append(list(deltas))
-        await original_publish(ticker, deltas)
+        await original_publish(ticker, deltas, **kwargs)
 
     monkeypatch.setattr(order_book_cache, "publish_deltas", spy_publish)
 
@@ -277,3 +284,66 @@ async def test_sync_state_to_cache_seeds_multicast_publisher_sequences(
     mock_multicast.seed_sequence.assert_called_once_with(
         "AAPL", active_book.delta_buffer.current_sequence
     )
+
+
+@pytest.mark.asyncio
+async def test_matching_engine_builds_snapshot_and_serialises_deltas_once(
+    matching_engine: MatchingEngine,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Reuse one snapshot and pre-encoded deltas across cache, pubsub, multicast."""
+    stock_id = uuid4()
+    book = OrderBook(stock_id, "TICKER")
+    matching_engine.order_books[stock_id] = book
+
+    snapshot_calls = 0
+    original_get_full_snapshot = book.get_full_snapshot
+
+    def spy_snapshot() -> dict[str, Any]:
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return original_get_full_snapshot()
+
+    monkeypatch.setattr(book, "get_full_snapshot", spy_snapshot)
+
+    delta_to_dict_calls = 0
+    original_to_dict = Delta.to_dict
+
+    def spy_to_dict(self: Delta) -> dict[str, Any]:
+        nonlocal delta_to_dict_calls
+        delta_to_dict_calls += 1
+        result = original_to_dict(self)
+        assert orjson.loads(orjson.dumps(result)) == orjson.loads(
+            orjson.dumps(asdict(self), default=str)
+        )
+        return result
+
+    monkeypatch.setattr(Delta, "to_dict", spy_to_dict)
+
+    published_payloads: list[bytes] = []
+    original_publish = order_book_cache.redis.publish
+
+    async def spy_redis_publish(channel: str, message: bytes) -> None:
+        published_payloads.append(message)
+        await original_publish(channel, message)
+
+    monkeypatch.setattr(order_book_cache.redis, "publish", spy_redis_publish)
+
+    mock_multicast = MagicMock(spec=MulticastPublisher)
+    matching_engine.multicast_publisher = cast(MulticastPublisher, mock_multicast)
+
+    await matching_engine.process_order(create_order(stock_id, side=OrderSide.SELL))
+    assert snapshot_calls == 1
+    assert delta_to_dict_calls == 1
+    assert mock_multicast.send.call_count == 1
+    assert len(published_payloads) == 1
+    assert len(orjson.loads(published_payloads[0])) == 1
+
+    # Crossing buy produces 2 deltas (TRADE + LEVEL_REMOVE): each serialised once.
+    await matching_engine.process_order(create_order(stock_id, side=OrderSide.BUY))
+    assert snapshot_calls == 2
+    assert delta_to_dict_calls == 3
+    assert mock_multicast.send.call_count == 3
+    assert len(published_payloads) == 2
+    decoded_pubsub = orjson.loads(published_payloads[1])
+    assert [d["delta_type"] for d in decoded_pubsub] == ["TRADE", "LEVEL_REMOVE"]
