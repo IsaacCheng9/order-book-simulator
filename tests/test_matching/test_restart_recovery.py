@@ -28,6 +28,7 @@ from aiokafka.errors import (
     RequestTimedOutError,
     TopicAuthorizationFailedError,
     UnknownError,
+    UnknownMemberIdError,
 )
 from aiokafka.protocol.commit import OffsetCommitRequest, OffsetCommitResponse_v2
 from aiokafka.protocol.group import HeartbeatRequest, HeartbeatResponse_v0
@@ -5146,3 +5147,89 @@ async def test_bound_commit_returns_false_when_ownership_lost_before_kafka_error
     assert committed is False
     assert attempts == 1
     sleep_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_bound_commit_unknown_member_id_resets_generation_and_returns_false(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Reset coordinator generation and return False on UnknownMemberIdError."""
+    sent_requests: list[tuple[int, str]] = []
+
+    class UnknownMemberCommitClient(_BaseBoundCommitClient):
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            del node_id, group
+            assert isinstance(request, OffsetCommitRequest)
+            sent_requests.append(
+                (request._consumer_group_generation_id, request._consumer_id)
+            )
+            return OffsetCommitResponse_v2(
+                [("orders", [(0, UnknownMemberIdError.errno)])]
+            )
+
+    consumer, coordinator, _, _ = _build_bound_commit_harness(
+        UnknownMemberCommitClient(),
+        generation=10,
+        member_id="member-10",
+    )
+    reset_spy = MagicMock(wraps=coordinator.reset_generation)
+    monkeypatch.setattr(coordinator, "reset_generation", reset_spy)
+    target_generation = consumer._rebalance_generation
+
+    committed = await consumer._commit_in_generation(target_generation)
+
+    assert committed is False
+    assert sent_requests == [(10, "member-10")]
+    reset_spy.assert_called_once_with()
+    assert coordinator.generation == -1
+    assert coordinator.member_id == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_cls",
+    [
+        RebalanceInProgressError,
+        IllegalGenerationError,
+        UnknownMemberIdError,
+    ],
+)
+async def test_bound_commit_stale_identity_error_does_not_mutate_newer_coordinator(
+    error_cls: type[BrokerResponseError],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Ignore stale rebalance/generation errors once coordinator advances."""
+    coordinator_holder: dict[str, GroupCoordinator] = {}
+    attempts = 0
+
+    class AdvancingIdentityClient(_BaseBoundCommitClient):
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            nonlocal attempts
+            del node_id, group
+            assert isinstance(request, OffsetCommitRequest)
+            attempts += 1
+            # Advance coordinator to a newer identity before returning the stale error.
+            coordinator_holder["coordinator"].generation = 12
+            coordinator_holder["coordinator"].member_id = "member-12"
+            return OffsetCommitResponse_v2([("orders", [(0, error_cls.errno)])])
+
+    consumer, coordinator, _, _ = _build_bound_commit_harness(
+        AdvancingIdentityClient(),
+        generation=11,
+        member_id="member-11",
+    )
+    coordinator_holder["coordinator"] = coordinator
+    rejoin_spy = MagicMock(wraps=coordinator.request_rejoin)
+    reset_spy = MagicMock(wraps=coordinator.reset_generation)
+    monkeypatch.setattr(coordinator, "request_rejoin", rejoin_spy)
+    monkeypatch.setattr(coordinator, "reset_generation", reset_spy)
+    target_generation = consumer._rebalance_generation
+
+    committed = await consumer._commit_in_generation(target_generation)
+
+    assert committed is False
+    assert attempts == 1
+    rejoin_spy.assert_not_called()
+    reset_spy.assert_not_called()
+    assert coordinator.generation == 12
+    assert coordinator.member_id == "member-12"
