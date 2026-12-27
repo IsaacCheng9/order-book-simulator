@@ -236,8 +236,11 @@ class MatchingEngine:
             order_updates=order_updates if order_updates is not None else [],
             trades=serialised_trades,
         )
+        message_key = stock_id.bytes
         for encoded_payload in payloads:
-            await self.producer.send_and_wait("market-data", encoded_payload)
+            await self.producer.send_and_wait(
+                "market-data", encoded_payload, key=message_key
+            )
 
         # Record analytics using the order book's O(1) top-of-book prices and
         # incrementally maintained bid/ask depths.

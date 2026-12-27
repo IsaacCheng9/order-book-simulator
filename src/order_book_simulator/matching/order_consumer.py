@@ -435,7 +435,8 @@ class OrderConsumer:
         event = self._build_rejected_order_event(order_data, str(error), event_time)
         if event is None:
             return
-        await producer.send_and_wait("market-data", orjson.dumps(event))
+        stock_key = UUID(event["stock_id"]).bytes
+        await producer.send_and_wait("market-data", orjson.dumps(event), key=stock_key)
 
     def _log_rejected_order(
         self,
