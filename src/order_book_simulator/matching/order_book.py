@@ -108,10 +108,6 @@ class OrderBook:
         self._last_deltas: list[Delta] = []
         self._last_order_updates: list[dict[str, Any]] = []
 
-    def has_processed_order(self, order_id: UUID | str) -> bool:
-        """Return True if order_id is active or in the recent terminal window."""
-        return _coerce_uuid(order_id) in self.processed_order_ids
-
     @property
     def last_deltas(self) -> list[Delta]:
         """Return deltas emitted by the most recent order or cancel call."""

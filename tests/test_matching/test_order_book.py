@@ -376,7 +376,6 @@ def test_bounded_processed_order_ids_keeps_active_and_evicts_oldest_terminal() -
         terminal_ids.append(sell["id"])
 
     assert resting_bid["id"] in book.processed_order_ids
-    assert book.has_processed_order(str(resting_bid["id"])) is True
     # Only the 3 most recent terminal orders remain; the oldest 2 were evicted.
     assert terminal_ids[0] not in book.processed_order_ids
     assert terminal_ids[1] not in book.processed_order_ids

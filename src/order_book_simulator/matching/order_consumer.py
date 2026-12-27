@@ -132,7 +132,7 @@ class OrderConsumer:
         """Return True if Redis already holds any delta_seq:* watermark."""
         redis_client = order_book_cache.redis
         if hasattr(redis_client, "scan_iter"):
-            async for _ in redis_client.scan_iter(match="delta_seq:*", count=1):
+            async for _ in redis_client.scan_iter(match="delta_seq:*", count=100):
                 return True
             return False
         keys = await redis_client.keys("delta_seq:*")
@@ -461,6 +461,13 @@ class OrderConsumer:
         its last committed offset with downstream publishing suppressed, seeks
         back to the committed offset, and syncs rebuilt snapshots and delta
         buffers to Redis before live consumption resumes.
+
+        Raises:
+            RuntimeError: If no partitions are assigned after startup polls,
+                committed offsets are missing while Redis already holds
+                delta_seq:* watermarks, the orders topic is truncated past
+                offset 0, replay stalls before reaching a committed offset, or
+                rebalances fail to stabilise within the retry limit.
         """
         if self.consumer is None:
             self._replayed_generation = self._rebalance_generation
