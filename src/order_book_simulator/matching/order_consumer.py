@@ -8,7 +8,13 @@ from typing import Any
 from uuid import UUID
 
 import orjson
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord
+from aiokafka import (
+    AIOKafkaConsumer,
+    AIOKafkaProducer,
+    ConsumerRebalanceListener,
+    ConsumerRecord,
+    TopicPartition,
+)
 from redis.asyncio import Redis
 
 from order_book_simulator.common.cache import order_book_cache
@@ -26,6 +32,7 @@ from order_book_simulator.multicast.multicast_publisher import MulticastPublishe
 
 logger = logging.getLogger(__name__)
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+MAX_REPLAY_REBALANCE_ATTEMPTS = 3
 
 # Exceptions that indicate the Kafka message cannot be parsed or does
 # not match the consumer envelope contract. These are skipped with
@@ -37,6 +44,21 @@ MALFORMED_MESSAGE_ERRORS = (
     ValueError,
     TypeError,
 )
+
+
+class _OrderRebalanceListener(ConsumerRebalanceListener):
+    """Track Kafka partition revocations and assignments for safe replay."""
+
+    def __init__(self, order_consumer: OrderConsumer) -> None:
+        self._order_consumer = order_consumer
+
+    def on_partitions_revoked(self, revoked: Any) -> None:
+        """Clear stale in-memory state and mark replay required on revocation."""
+        self._order_consumer._handle_partitions_revoked(revoked)
+
+    def on_partitions_assigned(self, assigned: Any) -> None:
+        """Mark replay required so assigned partitions rebuild before live work."""
+        self._order_consumer._handle_partitions_assigned(assigned)
 
 
 class OrderConsumer:
@@ -52,6 +74,7 @@ class OrderConsumer:
         retry_delay: int = 5,
         session_timeout_ms: int = 10000,
         heartbeat_interval_ms: int = 1000,
+        on_ready: Callable[[], Awaitable[Any]] | None = None,
     ):
         """
         Creates a new order consumer.
@@ -66,6 +89,8 @@ class OrderConsumer:
             retry_delay: Delay between connection attempts in seconds.
             session_timeout_ms: Kafka session timeout in milliseconds.
             heartbeat_interval_ms: Kafka heartbeat interval in milliseconds.
+            on_ready: Optional async hook invoked once startup replay completes
+                and before live consumption begins.
         """
         self.consumer: AIOKafkaConsumer | None = None
         self.matching_engine = matching_engine
@@ -78,6 +103,40 @@ class OrderConsumer:
         self.retry_delay = retry_delay
         self.session_timeout_ms = session_timeout_ms
         self.heartbeat_interval_ms = heartbeat_interval_ms
+        self.on_ready = on_ready
+        self._rebalance_generation: int = 0
+        self._replayed_generation: int = -1
+
+    def _handle_partitions_revoked(self, revoked: Any) -> None:
+        """Reset in-memory order books when Kafka revokes assigned partitions."""
+        self._rebalance_generation += 1
+        if revoked:
+            revoked_sorted = sorted(revoked, key=lambda tp: (tp.topic, tp.partition))
+            logger.info(
+                f"Partitions revoked during rebalance: {revoked_sorted}. "
+                "Clearing in-memory order books pending replay."
+            )
+            self.matching_engine.order_books.clear()
+
+    def _handle_partitions_assigned(self, assigned: Any) -> None:
+        """Require committed-offset replay after a Kafka partition assignment."""
+        self._rebalance_generation += 1
+        assigned_sorted = sorted(assigned, key=lambda tp: (tp.topic, tp.partition))
+        logger.info(
+            f"Partitions assigned: {assigned_sorted}. "
+            "Committed-offset replay required before live processing."
+        )
+
+    @staticmethod
+    async def _has_cached_delta_sequences() -> bool:
+        """Return True if Redis already holds any delta_seq:* watermark."""
+        redis_client = order_book_cache.redis
+        if hasattr(redis_client, "scan_iter"):
+            async for _ in redis_client.scan_iter(match="delta_seq:*", count=100):
+                return True
+            return False
+        keys = await redis_client.keys("delta_seq:*")
+        return bool(keys)
 
     @staticmethod
     def _decode_message_payload(value: bytes) -> dict[str, Any]:
@@ -402,8 +461,16 @@ class OrderConsumer:
         its last committed offset with downstream publishing suppressed, seeks
         back to the committed offset, and syncs rebuilt snapshots and delta
         buffers to Redis before live consumption resumes.
+
+        Raises:
+            RuntimeError: If no partitions are assigned after startup polls,
+                committed offsets are missing while Redis already holds
+                delta_seq:* watermarks, the orders topic is truncated past
+                offset 0, replay stalls before reaching a committed offset, or
+                rebalances fail to stabilise within the retry limit.
         """
         if self.consumer is None:
+            self._replayed_generation = self._rebalance_generation
             return
 
         required_methods = (
@@ -414,90 +481,205 @@ class OrderConsumer:
             "getmany",
         )
         if not all(hasattr(self.consumer, method) for method in required_methods):
+            self._replayed_generation = self._rebalance_generation
             return
 
-        partitions = sorted(
-            self.consumer.assignment(),
-            key=lambda tp: (tp.topic, tp.partition),
-        )
-        # If assignment has not settled yet, trigger a brief poll before
-        # checking again so startup replay never silently skips assigned work.
-        # Rewind any records prefetched during assignment so fresh partitions
-        # never lose their first batch.
-        if not partitions:
-            for _ in range(5):
-                prefetched = await self.consumer.getmany(timeout_ms=200)
-                for tp, records in prefetched.items():
-                    if records:
-                        self.consumer.seek(tp, records[0].offset)
-                partitions = sorted(
-                    self.consumer.assignment(),
-                    key=lambda tp: (tp.topic, tp.partition),
-                )
-                if partitions:
-                    break
-        if not partitions:
-            return
-
-        beginning_offsets = await self.consumer.beginning_offsets(partitions)
-        replay_targets: list[tuple[Any, int, int]] = []
-        for tp in partitions:
-            committed_offset = await self.consumer.committed(tp)
-            beginning_offset = beginning_offsets.get(tp, 0)
-            if committed_offset is None or committed_offset == 0:
-                continue
-            if beginning_offset > 0:
-                raise RuntimeError(
-                    "Cannot rebuild order books from truncated orders topic: "
-                    f"topic={tp.topic}, partition={tp.partition}, "
-                    f"beginning_offset={beginning_offset}, "
-                    f"committed_offset={committed_offset}"
-                )
-            replay_targets.append((tp, 0, committed_offset))
-
-        if not replay_targets:
-            return
-
-        replayed_count = 0
-        for tp, start_offset, target_offset in replay_targets:
-            self.consumer.seek(tp, start_offset)
-            next_offset = start_offset
-            empty_polls = 0
-            while next_offset < target_offset:
-                batches = await self.consumer.getmany(tp, timeout_ms=1000)
-                records = batches.get(tp, [])
-                if not records:
-                    if hasattr(self.consumer, "position"):
-                        current_pos = await self.consumer.position(tp)
-                        if current_pos >= target_offset:
-                            break
-                    empty_polls += 1
-                    if empty_polls >= 5:
-                        raise RuntimeError(
-                            "Startup replay stalled before reaching committed offset: "
-                            f"topic={tp.topic}, partition={tp.partition}, "
-                            f"next_offset={next_offset}, "
-                            f"target_offset={target_offset}"
-                        )
-                    continue
-
-                empty_polls = 0
-                for record in records:
-                    if record.offset >= target_offset:
-                        next_offset = target_offset
+        for attempt in range(1, MAX_REPLAY_REBALANCE_ATTEMPTS + 1):
+            partitions = sorted(
+                self.consumer.assignment(),
+                key=lambda tp: (tp.topic, tp.partition),
+            )
+            # If assignment has not settled yet, trigger a brief poll before
+            # checking again so startup replay never silently skips assigned
+            # work. Rewind any records prefetched during assignment so fresh
+            # partitions never lose their first batch.
+            if not partitions:
+                for _ in range(5):
+                    prefetched = await self.consumer.getmany(timeout_ms=200)
+                    current_assignment = self.consumer.assignment()
+                    for tp, records in prefetched.items():
+                        if records and tp in current_assignment:
+                            self.consumer.seek(tp, records[0].offset)
+                    partitions = sorted(
+                        current_assignment,
+                        key=lambda tp: (tp.topic, tp.partition),
+                    )
+                    if partitions:
                         break
-                    await self._process_message(record, publish=False)
-                    replayed_count += 1
-                    next_offset = record.offset + 1
+            if not partitions:
+                raise RuntimeError(
+                    "OrderConsumer started with no assigned partitions; "
+                    "refusing to process without replay"
+                )
 
-            # Restore exact fetch cursor so live consumption begins at the
-            # first uncommitted offset without dropping or double-replaying.
-            self.consumer.seek(tp, target_offset)
+            # Capture the rebalance generation after assignment has settled so
+            # delayed initial assignment does not force a duplicate replay.
+            target_generation = self._rebalance_generation
 
-        await self.matching_engine.sync_state_to_cache()
-        logger.info(
-            f"Replayed {replayed_count} committed order messages across "
-            f"{len(replay_targets)} partition(s) and synced Redis cache."
+            beginning_offsets = await self.consumer.beginning_offsets(partitions)
+            committed_by_tp: dict[TopicPartition, int | None] = {}
+            for tp in partitions:
+                committed_by_tp[tp] = await self.consumer.committed(tp)
+
+            if self._rebalance_generation != target_generation:
+                logger.info(
+                    "Kafka rebalance detected while loading offsets for replay "
+                    f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
+                    "restarting replay."
+                )
+                self.matching_engine.order_books.clear()
+                continue
+
+            for tp in partitions:
+                beginning_offset = beginning_offsets.get(tp, 0)
+                if beginning_offset > 0:
+                    committed_offset = committed_by_tp[tp]
+                    raise RuntimeError(
+                        "Cannot rebuild order books from truncated orders topic: "
+                        f"topic={tp.topic}, partition={tp.partition}, "
+                        f"beginning_offset={beginning_offset}, "
+                        f"committed_offset={committed_offset}"
+                    )
+
+            missing_committed_partitions = [
+                tp for tp, offset in committed_by_tp.items() if offset is None
+            ]
+            if missing_committed_partitions:
+                has_cached_seqs = await self._has_cached_delta_sequences()
+                if has_cached_seqs:
+                    raise RuntimeError(
+                        "OrderConsumer found no committed Kafka offsets while Redis "
+                        "already holds delta_seq:* watermarks; refusing to reprocess "
+                        "history as live traffic."
+                    )
+                if hasattr(self.consumer, "commit"):
+                    if self._rebalance_generation != target_generation:
+                        logger.info(
+                            "Kafka rebalance detected before baseline offset commit "
+                            f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
+                            "restarting replay."
+                        )
+                        self.matching_engine.order_books.clear()
+                        continue
+                    baseline_offsets = dict.fromkeys(missing_committed_partitions, 0)
+                    await self.consumer.commit(baseline_offsets)
+                    if self._rebalance_generation != target_generation:
+                        logger.info(
+                            "Kafka rebalance detected during baseline offset commit "
+                            f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
+                            "restarting replay."
+                        )
+                        self.matching_engine.order_books.clear()
+                        continue
+
+            replay_targets: list[tuple[TopicPartition, int, int]] = []
+            for tp in partitions:
+                committed_offset = committed_by_tp[tp]
+                if committed_offset is None or committed_offset == 0:
+                    continue
+                replay_targets.append((tp, 0, committed_offset))
+
+            if not replay_targets:
+                if self._rebalance_generation != target_generation:
+                    self.matching_engine.order_books.clear()
+                    continue
+                self._replayed_generation = target_generation
+                return
+
+            replayed_count = 0
+            rebalance_interrupted = False
+            for tp, start_offset, target_offset in replay_targets:
+                if self._rebalance_generation != target_generation:
+                    rebalance_interrupted = True
+                    break
+                self.consumer.seek(tp, start_offset)
+                next_offset = start_offset
+                empty_polls = 0
+                while next_offset < target_offset:
+                    batches = await self.consumer.getmany(tp, timeout_ms=1000)
+                    if self._rebalance_generation != target_generation:
+                        rebalance_interrupted = True
+                        break
+                    records = batches.get(tp, [])
+                    if not records:
+                        if hasattr(self.consumer, "position"):
+                            current_pos = await self.consumer.position(tp)
+                            if self._rebalance_generation != target_generation:
+                                rebalance_interrupted = True
+                                break
+                            if current_pos >= target_offset:
+                                break
+                        empty_polls += 1
+                        if empty_polls >= 5:
+                            raise RuntimeError(
+                                "Startup replay stalled before reaching committed "
+                                f"offset: topic={tp.topic}, "
+                                f"partition={tp.partition}, "
+                                f"next_offset={next_offset}, "
+                                f"target_offset={target_offset}"
+                            )
+                        continue
+
+                    empty_polls = 0
+                    for record in records:
+                        if self._rebalance_generation != target_generation:
+                            rebalance_interrupted = True
+                            break
+                        if record.offset >= target_offset:
+                            next_offset = target_offset
+                            break
+                        await self._process_message(record, publish=False)
+                        if self._rebalance_generation != target_generation:
+                            rebalance_interrupted = True
+                            break
+                        replayed_count += 1
+                        next_offset = record.offset + 1
+                    if rebalance_interrupted:
+                        break
+
+                if rebalance_interrupted:
+                    break
+
+                # Restore exact fetch cursor so live consumption begins at the
+                # first uncommitted offset without dropping or double-replaying.
+                self.consumer.seek(tp, target_offset)
+
+            if rebalance_interrupted or self._rebalance_generation != target_generation:
+                logger.info(
+                    "Kafka rebalance detected during replay "
+                    f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
+                    "restarting replay."
+                )
+                self.matching_engine.order_books.clear()
+                continue
+
+            await self.matching_engine.sync_state_to_cache(
+                should_continue=(
+                    lambda expected_generation=target_generation: (
+                        self._rebalance_generation == expected_generation
+                    )
+                )
+            )
+            if self._rebalance_generation != target_generation:
+                logger.info(
+                    "Kafka rebalance detected during replay cache sync "
+                    f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
+                    "restarting replay."
+                )
+                self.matching_engine.order_books.clear()
+                continue
+
+            self._replayed_generation = target_generation
+            logger.info(
+                f"Replayed {replayed_count} committed order messages across "
+                f"{len(replay_targets)} partition(s) and synced Redis cache."
+            )
+            return
+
+        self.matching_engine.order_books.clear()
+        raise RuntimeError(
+            "OrderConsumer replay failed to stabilise after "
+            f"{MAX_REPLAY_REBALANCE_ATTEMPTS} rebalance attempts."
         )
 
     async def start(self) -> None:
@@ -516,6 +698,11 @@ class OrderConsumer:
             # so early orders published during stack startup are not dropped.
             auto_offset_reset="earliest",
         )
+        if hasattr(self.consumer, "subscribe"):
+            self.consumer.subscribe(
+                [self.topic],
+                listener=_OrderRebalanceListener(self),
+            )
 
         for attempt in range(self.max_retries):
             try:
@@ -540,7 +727,18 @@ class OrderConsumer:
 
         try:
             await self._replay_committed_orders()
+            if self.on_ready is not None:
+                await self.on_ready()
             async for message in self.consumer:
+                if self._replayed_generation != self._rebalance_generation:
+                    if hasattr(self.consumer, "seek"):
+                        self.consumer.seek(
+                            TopicPartition(message.topic, message.partition),
+                            message.offset,
+                        )
+                    self.matching_engine.order_books.clear()
+                    await self._replay_committed_orders()
+                    continue
                 await self._process_message(message)
                 # Commit only after _process_message returns. Unexpected
                 # exceptions skip this and bubble up, so the message is
@@ -596,18 +794,20 @@ async def main() -> None:
             analytics=analytics,
             multicast_publisher=multicast_publisher,
         )
+
+        async def _start_multicast_heartbeats() -> None:
+            if multicast_publisher is not None:
+                await multicast_publisher.start_heartbeat_task(interval_seconds=1.0)
+
         consumer = OrderConsumer(
             matching_engine=matching_engine,
             bootstrap_servers=bootstrap_servers,
             session_timeout_ms=10000,
             heartbeat_interval_ms=1000,
+            on_ready=_start_multicast_heartbeats,
         )
 
-        await multicast_publisher.start_heartbeat_task(interval_seconds=1.0)
         await consumer.start()
-        # Keep the consumer running until the user interrupts the program.
-        while True:
-            await asyncio.sleep(1)
     except KeyboardInterrupt:
         logger.info("Shutting down consumer...")
     finally:

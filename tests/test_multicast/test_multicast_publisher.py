@@ -175,3 +175,40 @@ async def test_start_heartbeat_rejects_non_positive_interval(mock_socket):
     publisher = MulticastPublisher(GROUP, PORT)
     with pytest.raises(ValueError, match="positive"):
         await publisher.start_heartbeat_task(interval_seconds=0)
+
+
+@pytest.mark.asyncio
+async def test_seed_sequence_updates_monotonically_for_heartbeats(mock_socket):
+    """Seed sequences monotonically without sending datagrams until heartbeats run."""
+    publisher = MulticastPublisher(GROUP, PORT)
+    publisher.seed_sequence("AAPL", 12)
+    publisher.seed_sequence("AAPL", 5)
+    publisher.seed_sequence("MSFT", 4)
+
+    mock_socket.sendto.assert_not_called()
+    assert publisher._latest_sequences == {"AAPL": 12, "MSFT": 4}
+
+    await publisher.start_heartbeat_task(interval_seconds=0.05)
+    await asyncio.sleep(0.08)
+    await publisher.stop_heartbeat_task()
+
+    seen: dict[str, set[int]] = {}
+    for call in mock_socket.sendto.call_args_list:
+        msg_type, symbol, seq, payload = decode(call[0][0])
+        assert msg_type == HEARTBEAT
+        assert payload == b""
+        seen.setdefault(symbol, set()).add(seq)
+
+    assert seen["AAPL"] == {12}
+    assert seen["MSFT"] == {4}
+
+
+@pytest.mark.parametrize(
+    "symbol,seq",
+    [("", 1), ("AAPL", -1), ("AAPL", True)],
+)
+def test_seed_sequence_rejects_invalid_arguments(mock_socket, symbol, seq):
+    """Reject empty symbols, negative sequences, and boolean sequence values."""
+    publisher = MulticastPublisher(GROUP, PORT)
+    with pytest.raises(ValueError):
+        publisher.seed_sequence(symbol, seq)

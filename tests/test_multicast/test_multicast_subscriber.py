@@ -314,3 +314,82 @@ def test_subscriber_rejects_invalid_interface_before_socket_creation(
         MulticastSubscriber(GROUP, PORT, RECOVERY_BASE_URL, interface=invalid_interface)
 
     socket_ctor.assert_not_called()
+
+
+def test_subscriber_caps_delta_history_per_symbol(monkeypatch):
+    """Bound deltas_by_symbol per symbol to max_delta_history retaining newest."""
+    mock_sock = MagicMock()
+    monkeypatch.setattr(sub_module.socket, "socket", lambda *a, **kw: mock_sock)
+    sub = MulticastSubscriber(GROUP, PORT, RECOVERY_BASE_URL, max_delta_history=3)
+    try:
+        for seq in range(1, 7):
+            payload = orjson.dumps({"sequence_number": seq})
+            sub.process_message(encode(DELTA, seq, payload, symbol="AAPL"))
+
+        assert [d["sequence_number"] for d in sub.deltas_by_symbol["AAPL"]] == [
+            4,
+            5,
+            6,
+        ]
+        assert sub.expected_sequences["AAPL"] == 7
+    finally:
+        sub.close()
+
+
+def test_subscriber_caps_delta_history_across_gap_recovery(monkeypatch):
+    """Enforce max_delta_history when gap recovery extends symbol history."""
+    mock_sock = MagicMock()
+    monkeypatch.setattr(sub_module.socket, "socket", lambda *a, **kw: mock_sock)
+    sub = MulticastSubscriber(GROUP, PORT, RECOVERY_BASE_URL, max_delta_history=3)
+    try:
+        mock_response = MagicMock()
+        mock_response.json.return_value = {
+            "deltas": [{"sequence_number": 2}, {"sequence_number": 3}],
+            "current_delta_sequence_number": 3,
+        }
+        monkeypatch.setattr(httpx, "get", lambda *a, **kw: mock_response)
+
+        sub.process_message(
+            encode(DELTA, 1, orjson.dumps({"sequence_number": 1}), symbol="AAPL")
+        )
+        sub.process_message(
+            encode(DELTA, 4, orjson.dumps({"sequence_number": 4}), symbol="AAPL")
+        )
+
+        assert [d["sequence_number"] for d in sub.deltas_by_symbol["AAPL"]] == [
+            2,
+            3,
+            4,
+        ]
+        assert sub.expected_sequences["AAPL"] == 5
+    finally:
+        sub.close()
+
+
+def test_subscriber_rejects_negative_max_delta_history_before_socket_creation(
+    monkeypatch,
+):
+    """Reject negative max_delta_history before opening a UDP socket."""
+    socket_ctor = MagicMock()
+    monkeypatch.setattr(sub_module.socket, "socket", socket_ctor)
+
+    with pytest.raises(ValueError, match="non-negative"):
+        MulticastSubscriber(GROUP, PORT, RECOVERY_BASE_URL, max_delta_history=-1)
+
+    socket_ctor.assert_not_called()
+
+
+def test_subscriber_zero_max_delta_history_discards_retained_deltas(monkeypatch):
+    """Advance sequences while retaining no delta history when cap is 0."""
+    mock_sock = MagicMock()
+    monkeypatch.setattr(sub_module.socket, "socket", lambda *a, **kw: mock_sock)
+    sub = MulticastSubscriber(GROUP, PORT, RECOVERY_BASE_URL, max_delta_history=0)
+    try:
+        for seq in (1, 2):
+            payload = orjson.dumps({"sequence_number": seq})
+            sub.process_message(encode(DELTA, seq, payload, symbol="AAPL"))
+
+        assert sub.deltas_by_symbol["AAPL"] == []
+        assert sub.expected_sequences["AAPL"] == 3
+    finally:
+        sub.close()

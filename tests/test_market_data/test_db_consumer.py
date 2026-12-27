@@ -69,13 +69,33 @@ class FakeKafkaConsumer:
 
 
 def create_market_data(stock_id: str | None = None) -> dict[str, Any]:
-    """Create test market data."""
+    """Create test market data with one canonical order update."""
+    resolved_stock_id = stock_id or str(uuid4())
+    now = "2026-07-26T12:00:00+00:00"
     return {
-        "stock_id": stock_id or str(uuid4()),
+        "schema_version": 1,
+        "stock_id": resolved_stock_id,
         "ticker": "TEST",
-        "bids": [{"price": "100.00", "quantity": "10", "order_count": 1}],
-        "asks": [{"price": "101.00", "quantity": "5", "order_count": 1}],
+        "timestamp": now,
         "trades": [],
+        "order_updates": [
+            {
+                "id": str(uuid4()),
+                "user_id": str(uuid4()),
+                "stock_id": resolved_stock_id,
+                "type": "LIMIT",
+                "side": "BUY",
+                "status": "PENDING",
+                "price": "100.00",
+                "quantity": "10",
+                "filled_quantity": "0",
+                "total_fee": "0",
+                "time_in_force": "GTC",
+                "client_order_id": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+        ],
     }
 
 
@@ -134,23 +154,16 @@ def mock_db(monkeypatch):
     mock_session.begin.return_value.__aexit__ = AsyncMock(return_value=None)
 
     mock_factory = MagicMock(return_value=mock_session)
-    mock_persist_snapshot = AsyncMock()
     mock_persist_order = AsyncMock()
     mock_persist_trades = AsyncMock()
 
     monkeypatch.setattr(db_consumer_module, "AsyncSessionLocal", mock_factory)
-    monkeypatch.setattr(
-        db_consumer_module,
-        "persist_market_snapshot",
-        mock_persist_snapshot,
-    )
     monkeypatch.setattr(db_consumer_module, "persist_order", mock_persist_order)
     monkeypatch.setattr(db_consumer_module, "persist_trades", mock_persist_trades)
 
     return SimpleNamespace(
         factory=mock_factory,
         session=mock_session,
-        persist_snapshot=mock_persist_snapshot,
         persist_order=mock_persist_order,
         persist_trades=mock_persist_trades,
     )
@@ -174,7 +187,7 @@ async def test_flush_batch_persists_market_data(consumer, mock_db):
 
     await consumer._flush_batch()
 
-    assert mock_db.persist_snapshot.call_count == 2
+    assert mock_db.persist_order.call_count == 2
     # No trades in test data, so persist_trades should not be called.
     mock_db.persist_trades.assert_not_called()
 
@@ -197,7 +210,7 @@ async def test_flush_batch_persists_trades_when_present(consumer, mock_db):
 
     await consumer._flush_batch()
 
-    mock_db.persist_snapshot.assert_called_once()
+    mock_db.persist_order.assert_called_once()
     mock_db.persist_trades.assert_called_once()
 
 
@@ -236,7 +249,7 @@ async def test_flush_batch_raises_and_retains_batch_on_db_error(consumer, mock_d
     consumer.batch = [create_market_data()]
     topic_partition = TopicPartition("market-data", 0)
     consumer.pending_offsets = {topic_partition: 43}
-    mock_db.persist_snapshot.side_effect = Exception("DB error")
+    mock_db.persist_order.side_effect = Exception("DB error")
 
     with pytest.raises(Exception, match="DB error"):
         await consumer._flush_batch()
@@ -256,11 +269,11 @@ async def test_flush_batch_retries_before_success(mock_db):
         retry_backoff_ms=0,
     )
     consumer.batch = [create_market_data()]
-    mock_db.persist_snapshot.side_effect = [Exception("transient"), None]
+    mock_db.persist_order.side_effect = [Exception("transient"), None]
 
     await consumer._flush_batch()
 
-    assert mock_db.persist_snapshot.call_count == 2
+    assert mock_db.persist_order.call_count == 2
     assert len(consumer.batch) == 0
 
 
@@ -285,7 +298,7 @@ async def test_flush_batch_does_not_commit_offsets_on_db_error(consumer, mock_db
     consumer.consumer = cast(AIOKafkaConsumer, fake_consumer)
     consumer.batch = [create_market_data()]
     consumer.pending_offsets = {TopicPartition("market-data", 0): 43}
-    mock_db.persist_snapshot.side_effect = Exception("DB error")
+    mock_db.persist_order.side_effect = Exception("DB error")
 
     with pytest.raises(Exception, match="DB error"):
         await consumer._flush_batch()
@@ -369,7 +382,7 @@ async def test_start_flushes_partial_batch_after_timeout(
 
     fake_consumer = FakeKafkaConsumer.last_instance
     assert fake_consumer is not None
-    assert mock_db.persist_snapshot.call_count == 1
+    assert mock_db.persist_order.call_count == 1
     assert fake_consumer.commits == [{topic_partition: 1}]
     assert consumer.batch == []
 
@@ -396,7 +409,7 @@ async def test_start_commits_empty_messages_without_persisting(
     fake_consumer = FakeKafkaConsumer.last_instance
     assert fake_consumer is not None
     assert fake_consumer.commits == [{topic_partition: 6}]
-    mock_db.persist_snapshot.assert_not_called()
+    mock_db.persist_order.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -424,7 +437,7 @@ async def test_start_commits_malformed_messages_without_persisting(
     assert fake_consumer is not None
     assert fake_consumer.commits == [{topic_partition: 9}]
     assert "Skipping malformed market data Kafka message" in caplog.text
-    mock_db.persist_snapshot.assert_not_called()
+    mock_db.persist_order.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -465,7 +478,7 @@ async def test_start_defers_skipped_offset_until_buffered_record_is_persisted(
 
     fake_consumer = FakeKafkaConsumer.last_instance
     assert fake_consumer is not None
-    mock_db.persist_snapshot.assert_awaited_once()
+    mock_db.persist_order.assert_awaited_once()
     assert fake_consumer.commits == [{topic_partition: 7}]
 
 
@@ -483,7 +496,7 @@ async def test_start_retains_skipped_offset_when_earlier_persistence_fails(
     )
     topic_partition = TopicPartition("market-data", 0)
     valid_payload = orjson.dumps(create_market_data())
-    mock_db.persist_snapshot.side_effect = RuntimeError("database unavailable")
+    mock_db.persist_order.side_effect = RuntimeError("database unavailable")
     use_fake_kafka(
         monkeypatch,
         [
@@ -565,7 +578,7 @@ async def test_start_does_not_double_flush_on_mid_loop_failure(
     )
     topic_partition = TopicPartition("market-data", 0)
     valid_payload = orjson.dumps(create_market_data())
-    mock_db.persist_snapshot.side_effect = RuntimeError("overflow")
+    mock_db.persist_order.side_effect = RuntimeError("overflow")
     use_fake_kafka(
         monkeypatch,
         [{topic_partition: [make_record(valid_payload, offset=10)]}],
@@ -577,7 +590,7 @@ async def test_start_does_not_double_flush_on_mid_loop_failure(
     fake_consumer = FakeKafkaConsumer.last_instance
     assert fake_consumer is not None
     # Only the mid-loop flush ran (2 attempts), not a second flush in finally.
-    assert mock_db.persist_snapshot.await_count == 2
+    assert mock_db.persist_order.await_count == 2
     assert fake_consumer.commits == []
     assert fake_consumer.stopped is True
     assert consumer.consumer is None
@@ -642,7 +655,83 @@ async def test_flush_batch_persists_order_updates_and_passes_known_ids(
     await consumer._flush_batch()
 
     assert mock_db.persist_order.await_count == 2
-    mock_db.persist_snapshot.assert_awaited_once()
+    mock_db.persist_trades.assert_awaited_once()
+    passed_known = mock_db.persist_trades.await_args.kwargs["known_order_ids"]
+    assert {str(oid) for oid in passed_known} == {buyer_id, seller_id}
+
+
+@pytest.mark.asyncio
+async def test_flush_batch_shares_known_order_ids_across_chunked_events(
+    consumer, mock_db
+):
+    """Carry persisted order IDs across chunked order_updates and trade messages."""
+    stock_id = str(uuid4())
+    buyer_id = str(uuid4())
+    seller_id = str(uuid4())
+    now = "2026-07-26T12:00:00+00:00"
+    orders_chunk = {
+        "schema_version": 1,
+        "stock_id": stock_id,
+        "ticker": "TEST",
+        "timestamp": now,
+        "order_updates": [
+            {
+                "id": buyer_id,
+                "user_id": str(uuid4()),
+                "stock_id": stock_id,
+                "type": "LIMIT",
+                "side": "BUY",
+                "status": "FILLED",
+                "price": "100.50",
+                "quantity": "5",
+                "filled_quantity": "5",
+                "total_fee": "0",
+                "time_in_force": "GTC",
+                "client_order_id": None,
+                "created_at": now,
+                "updated_at": now,
+            },
+            {
+                "id": seller_id,
+                "user_id": str(uuid4()),
+                "stock_id": stock_id,
+                "type": "LIMIT",
+                "side": "SELL",
+                "status": "FILLED",
+                "price": "100.50",
+                "quantity": "5",
+                "filled_quantity": "5",
+                "total_fee": "0",
+                "time_in_force": "GTC",
+                "client_order_id": None,
+                "created_at": now,
+                "updated_at": now,
+            },
+        ],
+        "trades": [],
+    }
+    trades_chunk = {
+        "schema_version": 1,
+        "stock_id": stock_id,
+        "ticker": "TEST",
+        "timestamp": now,
+        "order_updates": [],
+        "trades": [
+            {
+                "id": str(uuid4()),
+                "price": "100.50",
+                "quantity": "5",
+                "buyer_order_id": buyer_id,
+                "seller_order_id": seller_id,
+                "timestamp": now,
+            }
+        ],
+    }
+    consumer.batch = [orders_chunk, trades_chunk]
+
+    await consumer._flush_batch()
+
+    assert mock_db.persist_order.await_count == 2
     mock_db.persist_trades.assert_awaited_once()
     passed_known = mock_db.persist_trades.await_args.kwargs["known_order_ids"]
     assert {str(oid) for oid in passed_known} == {buyer_id, seller_id}
@@ -725,7 +814,7 @@ async def test_semantic_invalid_market_data_skipped_without_blocking_neighbours(
 
     fake_consumer = FakeKafkaConsumer.last_instance
     assert fake_consumer is not None
-    assert mock_db.persist_snapshot.await_count == 2
+    assert mock_db.persist_order.await_count == 2
     assert fake_consumer.commits == [{tp: 13}]
 
 
@@ -752,7 +841,7 @@ async def test_semantic_invalid_after_buffered_valid_stays_uncommitted_on_db_err
             "asks": [],
         }
     )
-    mock_db.persist_snapshot.side_effect = RuntimeError("transient db disconnect")
+    mock_db.persist_order.side_effect = RuntimeError("transient db disconnect")
 
     use_fake_kafka(
         monkeypatch,

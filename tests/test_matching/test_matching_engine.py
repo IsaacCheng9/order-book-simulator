@@ -7,8 +7,14 @@ from uuid import UUID, uuid4
 import orjson
 import pytest
 
+from order_book_simulator.common.events import validate_market_data_event
 from order_book_simulator.common.models import OrderSide, OrderType
-from order_book_simulator.matching.matching_engine import MatchingEngine
+from order_book_simulator.matching.matching_engine import (
+    MAX_MARKET_DATA_MESSAGE_BYTES,
+    MatchingEngine,
+    _build_market_data_payloads,
+)
+from order_book_simulator.matching.order_book import OrderBook
 
 
 def create_order(stock_id: UUID) -> dict[str, Any]:
@@ -56,27 +62,27 @@ async def test_publishes_market_data_on_trade(
     calls = mock_kafka_producer.send_and_wait.call_args_list
     assert len(calls) == 2
 
-    # First publish - sell rests on the book, no trades.
+    # First publish - sell rests on the book, no trades, no full book depth.
     first_topic, first_bytes = calls[0].args
     assert first_topic == "market-data"
-    first_payload = orjson.loads(first_bytes)
+    first_payload = validate_market_data_event(orjson.loads(first_bytes))
     assert first_payload["stock_id"] == str(stock_id)
     assert first_payload["ticker"] == "TICKER"
-    assert first_payload["bids"] == []
-    assert first_payload["asks"] == [
-        {"price": "100", "quantity": "10", "order_count": 1}
-    ]
+    assert "bids" not in first_payload
+    assert "asks" not in first_payload
     assert first_payload["trades"] == []
+    assert len(first_payload["order_updates"]) == 1
 
-    # Second publish - buy lifts the offer, book empties, trade reported.
+    # Second publish - buy lifts the offer, trade reported, no full book depth.
     second_topic, second_bytes = calls[1].args
     assert second_topic == "market-data"
-    second_payload = orjson.loads(second_bytes)
+    second_payload = validate_market_data_event(orjson.loads(second_bytes))
     assert second_payload["stock_id"] == str(stock_id)
     assert second_payload["ticker"] == "TICKER"
-    assert second_payload["bids"] == []
-    assert second_payload["asks"] == []
+    assert "bids" not in second_payload
+    assert "asks" not in second_payload
     assert len(second_payload["trades"]) == 1
+    assert len(second_payload["order_updates"]) == 2
     trade = second_payload["trades"][0]
     assert UUID(trade["id"])
     assert trade["price"] == "100"
@@ -155,3 +161,141 @@ async def test_cancel_order_book_not_found(matching_engine: MatchingEngine):
 
     assert result["success"] is False
     assert result["reason"] == "Order book not found"
+
+
+@pytest.mark.asyncio
+async def test_large_sweep_chunks_market_data_under_512_kib_in_fk_order(
+    matching_engine: MatchingEngine, mock_kafka_producer: AsyncMock
+):
+    """Chunk a 1,600+ fill sweep below 512 KiB with order_updates before trades."""
+    stock_id = uuid4()
+    fill_count = 1_650
+    book = OrderBook(stock_id, "TICKER")
+    matching_engine.order_books[stock_id] = book
+
+    # Seed resting sells directly so one market buy sweeps 1,650 orders.
+    resting_ids: list[str] = []
+    base_time = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    for index in range(fill_count):
+        order_id = str(uuid4())
+        resting_ids.append(order_id)
+        book.add_order(
+            {
+                "id": order_id,
+                "price": Decimal("100.00") + Decimal(index) * Decimal("0.01"),
+                "quantity": Decimal(1),
+                "side": OrderSide.SELL,
+                "order_type": OrderType.LIMIT,
+                "created_at": base_time,
+            }
+        )
+
+    sweep_id = str(uuid4())
+    await matching_engine.process_order(
+        {
+            "id": sweep_id,
+            "stock_id": str(stock_id),
+            "ticker": "TICKER",
+            "price": None,
+            "quantity": Decimal(fill_count),
+            "side": OrderSide.BUY,
+            "order_type": OrderType.MARKET,
+            "gateway_received_at": base_time.isoformat(),
+        }
+    )
+
+    calls = mock_kafka_producer.send_and_wait.call_args_list
+    assert len(calls) >= 2
+
+    all_updates: list[dict[str, Any]] = []
+    all_trades: list[dict[str, Any]] = []
+    seen_trade_chunk = False
+    for call in calls:
+        topic, raw_bytes = call.args
+        assert topic == "market-data"
+        assert len(raw_bytes) < MAX_MARKET_DATA_MESSAGE_BYTES
+        assert len(raw_bytes) < 1_048_576
+
+        payload = validate_market_data_event(orjson.loads(raw_bytes))
+        assert "bids" not in payload
+        assert "asks" not in payload
+        updates = payload["order_updates"]
+        trades = payload["trades"]
+        if seen_trade_chunk:
+            # Once trades begin, no later chunk may carry order_updates.
+            assert updates == []
+        if trades:
+            seen_trade_chunk = True
+        all_updates.extend(updates)
+        all_trades.extend(trades)
+
+    assert len(all_trades) == fill_count
+    assert len(all_updates) == fill_count + 1
+    assert {u["id"] for u in all_updates} == set(resting_ids) | {sweep_id}
+
+
+def test_build_market_data_payloads_splits_strictly_below_budget():
+    """Split chunks when adding an update or trade would hit exact max_message_bytes."""
+    stock_id = uuid4()
+    timestamp = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC).isoformat()
+    header = {
+        "schema_version": 1,
+        "stock_id": str(stock_id),
+        "ticker": "TICKER",
+        "timestamp": timestamp,
+        "sequence_number": 7,
+    }
+    update_a = {"id": str(uuid4()), "status": "PENDING", "quantity": "10"}
+    update_b = {"id": str(uuid4()), "status": "FILLED", "quantity": "10"}
+    trade_a = {"id": str(uuid4()), "price": "100.00", "quantity": "10"}
+    trade_b = {"id": str(uuid4()), "price": "100.50", "quantity": "5"}
+
+    # Exact byte length of two updates packed into one payload.
+    exact_updates_bytes = len(
+        orjson.dumps({**header, "trades": [], "order_updates": [update_a, update_b]})
+    )
+    update_chunks = _build_market_data_payloads(
+        stock_id=stock_id,
+        ticker="TICKER",
+        timestamp=timestamp,
+        sequence_number=7,
+        order_updates=[update_a, update_b],
+        trades=[],
+        max_message_bytes=exact_updates_bytes,
+    )
+    assert len(update_chunks) == 2
+    assert all(len(chunk) < exact_updates_bytes for chunk in update_chunks)
+
+    # Exact byte length of one update and one trade packed into one payload.
+    exact_mixed_bytes = len(
+        orjson.dumps({**header, "trades": [trade_a], "order_updates": [update_a]})
+    )
+    mixed_chunks = _build_market_data_payloads(
+        stock_id=stock_id,
+        ticker="TICKER",
+        timestamp=timestamp,
+        sequence_number=7,
+        order_updates=[update_a],
+        trades=[trade_a],
+        max_message_bytes=exact_mixed_bytes,
+    )
+    assert len(mixed_chunks) == 2
+    assert all(len(chunk) < exact_mixed_bytes for chunk in mixed_chunks)
+    assert orjson.loads(mixed_chunks[0])["trades"] == []
+    assert orjson.loads(mixed_chunks[1])["order_updates"] == []
+
+    # Exact byte length of two trades packed into one payload.
+    exact_trades_bytes = len(
+        orjson.dumps({**header, "trades": [trade_a, trade_b], "order_updates": []})
+    )
+    trade_chunks = _build_market_data_payloads(
+        stock_id=stock_id,
+        ticker="TICKER",
+        timestamp=timestamp,
+        sequence_number=7,
+        order_updates=[],
+        trades=[trade_a, trade_b],
+        max_message_bytes=exact_trades_bytes,
+    )
+    assert len(trade_chunks) == 2
+    assert all(len(chunk) < exact_trades_bytes for chunk in trade_chunks)

@@ -5,7 +5,7 @@ from uuid import uuid4
 import pytest
 
 from order_book_simulator.common.models import OrderSide, OrderType
-from order_book_simulator.matching.order_book import OrderBook
+from order_book_simulator.matching.order_book import OrderBook, OrderRejectionError
 
 
 def create_order(
@@ -356,3 +356,121 @@ def test_cancel_order_accepts_str_and_uuid_interchangeably(
 
     assert order_book.cancel_order(str(order["id"])) is True
     assert order["id"] not in order_book.order_id_to_order
+
+
+def test_bounded_processed_order_ids_keeps_active_and_evicts_oldest_terminal() -> None:
+    """Retain active resting orders indefinitely while bounding terminal IDs."""
+    book = OrderBook(stock_id=uuid4(), ticker="TEST", max_recent_order_ids=3)
+
+    # Active resting order must stay tracked even after many terminal orders.
+    resting_bid = create_order(price=Decimal(90), quantity=Decimal(10))
+    book.add_order(resting_bid)
+
+    terminal_ids = []
+    for _ in range(5):
+        sell = create_order(
+            price=Decimal(100), quantity=Decimal(5), side=OrderSide.SELL
+        )
+        book.add_order(sell)
+        assert book.cancel_order(sell["id"]) is True
+        terminal_ids.append(sell["id"])
+
+    assert resting_bid["id"] in book.processed_order_ids
+    # Only the 3 most recent terminal orders remain; the oldest 2 were evicted.
+    assert terminal_ids[0] not in book.processed_order_ids
+    assert terminal_ids[1] not in book.processed_order_ids
+    for recent_id in terminal_ids[2:]:
+        assert recent_id in book.processed_order_ids
+    assert len(book.processed_order_ids) == 4
+
+
+def test_bounded_processed_order_ids_tracks_completed_resting_and_market_orders() -> (
+    None
+):
+    """Move fully filled resting orders and market orders into the FIFO window."""
+    book = OrderBook(stock_id=uuid4(), ticker="TEST", max_recent_order_ids=2)
+
+    sell = create_order(price=Decimal(100), quantity=Decimal(5), side=OrderSide.SELL)
+    book.add_order(sell)
+    market_buy = create_order(
+        price=None, quantity=Decimal(5), order_type=OrderType.MARKET
+    )
+    book.add_order(market_buy)
+
+    assert sell["id"] not in book.order_id_to_order
+    assert sell["id"] in book.processed_order_ids
+    assert market_buy["id"] in book.processed_order_ids
+
+    # One more terminal order evicts the earliest terminal order (sell) in FIFO order.
+    empty_market = create_order(
+        price=None, quantity=Decimal(1), order_type=OrderType.MARKET
+    )
+    book.add_order(empty_market)
+
+    assert sell["id"] not in book.processed_order_ids
+    assert market_buy["id"] in book.processed_order_ids
+    assert empty_market["id"] in book.processed_order_ids
+    assert len(book.processed_order_ids) == 2
+
+
+def test_order_book_rejects_negative_max_recent_order_ids() -> None:
+    """Reject negative max_recent_order_ids bounds on OrderBook creation."""
+    with pytest.raises(ValueError, match="non-negative"):
+        OrderBook(stock_id=uuid4(), ticker="TEST", max_recent_order_ids=-1)
+
+
+def test_bounded_processed_order_ids_zero_retains_only_active_orders() -> None:
+    """Track active orders without retaining terminal IDs when bound is 0."""
+    book = OrderBook(stock_id=uuid4(), ticker="TEST", max_recent_order_ids=0)
+
+    resting_bid = create_order(price=Decimal(90), quantity=Decimal(10))
+    book.add_order(resting_bid)
+
+    cancelled_sell = create_order(
+        price=Decimal(100), quantity=Decimal(5), side=OrderSide.SELL
+    )
+    book.add_order(cancelled_sell)
+    assert book.cancel_order(cancelled_sell["id"]) is True
+
+    market_buy = create_order(
+        price=None, quantity=Decimal(1), order_type=OrderType.MARKET
+    )
+    book.add_order(market_buy)
+
+    assert resting_bid["id"] in book.processed_order_ids
+    assert cancelled_sell["id"] not in book.processed_order_ids
+    assert market_buy["id"] not in book.processed_order_ids
+    assert len(book.processed_order_ids) == 1
+
+
+@pytest.mark.parametrize(
+    "field,raw_value",
+    [
+        ("price", "100.000000000"),
+        ("quantity", "10.000000000"),
+        ("price", "10." + "0" * 66_000),
+        ("quantity", "10." + "0" * 66_000),
+    ],
+)
+def test_order_book_rejects_over_padded_decimals_deterministically(
+    order_book: OrderBook,
+    field: str,
+    raw_value: str,
+) -> None:
+    """Reject over-padded decimals past 8 fractional places as OrderRejectionError."""
+    order: dict[str, object] = {
+        "id": uuid4(),
+        "price": "100.00",
+        "quantity": "10",
+        "side": OrderSide.BUY,
+        "order_type": OrderType.LIMIT,
+        "created_at": datetime.now(UTC),
+    }
+    order[field] = raw_value
+
+    with pytest.raises(OrderRejectionError, match="exponent out of range"):
+        order_book.add_order(order)
+
+    assert not order_book.bid_levels
+    assert not order_book.ask_levels
+    assert order_book.delta_buffer.current_sequence == 0

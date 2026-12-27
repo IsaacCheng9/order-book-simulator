@@ -1,3 +1,5 @@
+import logging
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -13,6 +15,98 @@ from order_book_simulator.common.models import Delta
 from order_book_simulator.market_data.analytics import MarketDataAnalytics
 from order_book_simulator.matching.order_book import OrderBook
 from order_book_simulator.multicast.multicast_publisher import MulticastPublisher
+
+logger = logging.getLogger(__name__)
+
+# Conservative per-message byte budget well below Kafka's 1 MiB default limit.
+MAX_MARKET_DATA_MESSAGE_BYTES = 512 * 1024
+
+
+def _build_market_data_payloads(
+    *,
+    stock_id: UUID,
+    ticker: str,
+    timestamp: str,
+    sequence_number: int,
+    order_updates: list[dict[str, Any]],
+    trades: list[dict[str, Any]],
+    max_message_bytes: int = MAX_MARKET_DATA_MESSAGE_BYTES,
+) -> list[bytes]:
+    """Pack order updates and trades into bounded market-data Kafka payloads.
+
+    Omits full order book depth and emits all order_updates before any trades
+    so PostgreSQL foreign keys on trade rows remain satisfied even when a large
+    sweep spans multiple Kafka messages or database batches.
+
+    Args:
+        stock_id: The stock UUID.
+        ticker: The stock ticker symbol.
+        timestamp: Deterministic ISO-8601 UTC event timestamp.
+        sequence_number: Current delta sequence number for the stock.
+        order_updates: Canonical order state updates produced by matching.
+        trades: Serialised trade records produced by matching.
+        max_message_bytes: Conservative per-message byte budget.
+
+    Returns:
+        One or more JSON-encoded market-data payloads bounded by
+        max_message_bytes when individual records fit the budget.
+    """
+    header = {
+        "schema_version": EVENT_SCHEMA_VERSION,
+        "stock_id": str(stock_id),
+        "ticker": ticker,
+        "timestamp": timestamp,
+        "sequence_number": sequence_number,
+    }
+    empty_payload = orjson.dumps({**header, "trades": [], "order_updates": []})
+    if not order_updates and not trades:
+        return [empty_payload]
+
+    base_bytes = len(empty_payload)
+    chunks: list[bytes] = []
+    chunk_updates: list[dict[str, Any]] = []
+    chunk_trades: list[dict[str, Any]] = []
+    chunk_bytes = base_bytes
+
+    def _flush_chunk() -> None:
+        nonlocal chunk_updates, chunk_trades, chunk_bytes
+        chunks.append(
+            orjson.dumps(
+                {
+                    **header,
+                    "trades": chunk_trades,
+                    "order_updates": chunk_updates,
+                }
+            )
+        )
+        chunk_updates = []
+        chunk_trades = []
+        chunk_bytes = base_bytes
+
+    for update in order_updates:
+        item_size = len(orjson.dumps(update))
+        sep = 1 if chunk_updates else 0
+        if chunk_updates and chunk_bytes + sep + item_size >= max_message_bytes:
+            _flush_chunk()
+            sep = 0
+        chunk_updates.append(update)
+        chunk_bytes += sep + item_size
+
+    for trade in trades:
+        item_size = len(orjson.dumps(trade))
+        sep = 1 if chunk_trades else 0
+        if (
+            chunk_updates or chunk_trades
+        ) and chunk_bytes + sep + item_size >= max_message_bytes:
+            _flush_chunk()
+            sep = 0
+        chunk_trades.append(trade)
+        chunk_bytes += sep + item_size
+
+    if chunk_updates or chunk_trades:
+        _flush_chunk()
+
+    return chunks
 
 
 class MatchingEngine:
@@ -43,19 +137,29 @@ class MatchingEngine:
         self.multicast_publisher: MulticastPublisher | None = multicast_publisher
 
     def _publish_deltas_to_multicast(self, deltas: list[Delta]) -> None:
-        """
-        Publishes the deltas to the multicast group.
+        """Publish deltas to the multicast group without failing order matching.
 
         Args:
             deltas: The list of deltas to publish.
         """
-        if self.multicast_publisher:
-            for delta in deltas:
+        if not self.multicast_publisher:
+            return
+        for delta in deltas:
+            try:
                 self.multicast_publisher.send(
                     delta.ticker,
                     delta.sequence_number,
                     orjson.dumps(asdict(delta), default=str),
                 )
+            except OSError as exc:
+                logger.warning(
+                    "Multicast delta send failed for "
+                    f"{delta.ticker} seq={delta.sequence_number}: {exc}"
+                )
+                if delta.sequence_number > 0:
+                    self.multicast_publisher.seed_sequence(
+                        delta.ticker, delta.sequence_number
+                    )
 
     async def _publish_market_data(
         self,
@@ -93,22 +197,16 @@ class MatchingEngine:
                 trade["stock_id"] = str(trade["stock_id"])
             await order_book_cache.append_trades(stock_id, trades)
 
-        # Get snapshot for Kafka payload (already string-serialised).
-        snapshot = order_book.get_full_snapshot()
-        payload = {
-            "schema_version": EVENT_SCHEMA_VERSION,
-            "stock_id": str(stock_id),
-            "ticker": ticker,
-            "timestamp": resolved_time.isoformat(),
-            "sequence_number": order_book.delta_buffer.current_sequence,
-            **snapshot,
-            "trades": trades,
-            "order_updates": order_updates if order_updates is not None else [],
-        }
-        await self.producer.send_and_wait(
-            "market-data",
-            orjson.dumps(payload),
+        payloads = _build_market_data_payloads(
+            stock_id=stock_id,
+            ticker=ticker,
+            timestamp=resolved_time.isoformat(),
+            sequence_number=order_book.delta_buffer.current_sequence,
+            order_updates=order_updates if order_updates is not None else [],
+            trades=trades,
         )
+        for encoded_payload in payloads:
+            await self.producer.send_and_wait("market-data", encoded_payload)
 
         # Record analytics using the actual order book price levels (not the
         # serialised snapshot) so we have proper PriceLevel objects with
@@ -137,20 +235,43 @@ class MatchingEngine:
             return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
         return datetime.now(UTC)
 
-    async def sync_state_to_cache(self) -> None:
+    async def sync_state_to_cache(
+        self,
+        should_continue: Callable[[], bool] | None = None,
+    ) -> None:
         """Sync rebuilt in-memory order books and delta buffers to Redis.
 
-        Called once after startup Kafka replay completes so Redis holds the
-        current snapshot, bounded delta history, and sequence watermark for
-        every recovered stock, even if Redis started empty.
+        Called after each committed-offset Kafka replay (on startup and after
+        rebalances) so Redis holds the current snapshot, bounded delta history,
+        and sequence watermark for every recovered stock, even if Redis started
+        empty. When a multicast publisher is configured, also seeds recovered
+        per-symbol sequence numbers.
+
+        Args:
+            should_continue: Optional callback checked before each Redis write
+                and multicast seed to abort immediately on partition
+                revocation.
         """
-        for stock_id, order_book in self.order_books.items():
+        for stock_id, order_book in list(self.order_books.items()):
+            if (
+                should_continue is not None and not should_continue()
+            ) or self.order_books.get(stock_id) is not order_book:
+                break
+            current_sequence = order_book.delta_buffer.current_sequence
             await order_book_cache.replace_order_book_and_deltas(
                 stock_id,
                 order_book.get_full_snapshot(),
                 order_book.delta_buffer.get_recent_deltas(),
-                order_book.delta_buffer.current_sequence,
+                current_sequence,
             )
+            if (
+                should_continue is not None and not should_continue()
+            ) or self.order_books.get(stock_id) is not order_book:
+                break
+            if self.multicast_publisher is not None and current_sequence > 0:
+                self.multicast_publisher.seed_sequence(
+                    order_book.ticker, current_sequence
+                )
 
     async def cancel_order(
         self,

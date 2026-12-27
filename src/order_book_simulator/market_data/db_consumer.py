@@ -14,7 +14,6 @@ from order_book_simulator.common.events import (
 )
 from order_book_simulator.database.connection import AsyncSessionLocal
 from order_book_simulator.market_data.persistence import (
-    persist_market_snapshot,
     persist_order,
     persist_trades,
 )
@@ -108,6 +107,7 @@ class MarketDataDBConsumer:
 
     async def _persist_batch(self, batch: list[dict[str, Any]]) -> None:
         async with AsyncSessionLocal() as session, session.begin():
+            persisted_order_ids: set[UUID] = set()
             for data in batch:
                 raw_stock_id = data["stock_id"]
                 stock_id = (
@@ -115,11 +115,9 @@ class MarketDataDBConsumer:
                     if isinstance(raw_stock_id, UUID)
                     else UUID(str(raw_stock_id))
                 )
-                persisted_order_ids: set[UUID] = set()
                 for order_update in data.get("order_updates") or []:
                     await persist_order(order_update, session)
                     persisted_order_ids.add(UUID(str(order_update["id"])))
-                await persist_market_snapshot(stock_id, data, session)
                 if data.get("trades"):
                     await persist_trades(
                         stock_id,

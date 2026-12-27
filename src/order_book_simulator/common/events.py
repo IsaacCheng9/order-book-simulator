@@ -333,10 +333,10 @@ def validate_market_data_event(payload: dict[str, Any]) -> dict[str, Any]:
     ):
         raise EventValidationError("sequence_number must be a non-negative integer.")
 
-    if "bids" not in payload or "asks" not in payload:
-        raise EventValidationError("Market data event must include bids and asks.")
-    _validate_book_levels(payload["bids"], "bids")
-    _validate_book_levels(payload["asks"], "asks")
+    if "bids" in payload:
+        _validate_book_levels(payload["bids"], "bids")
+    if "asks" in payload:
+        _validate_book_levels(payload["asks"], "asks")
     _validate_trades(payload.get("trades"), stock_id)
     _validate_order_updates(payload.get("order_updates"), stock_id)
     return payload
