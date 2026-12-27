@@ -3,7 +3,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import InvalidOperation
 from typing import Any
 from uuid import UUID
 
@@ -21,14 +21,11 @@ from order_book_simulator.common.cache import order_book_cache
 from order_book_simulator.common.events import (
     DEFAULT_USER_ID,
     MARKET_DATA_EVENT_SCHEMA_VERSION,
-    MAX_CLIENT_ORDER_ID_LENGTH,
     MAX_REJECTION_REASON_LENGTH,
     MAX_TICKER_LENGTH,
-    MAX_TIME_IN_FORCE_LENGTH,
     EventValidationError,
     validate_market_data_event,
     validate_order_event,
-    validate_order_schema_version,
     validate_schema_version,
 )
 from order_book_simulator.common.models import (
@@ -207,43 +204,6 @@ class OrderConsumer:
             raise ValueError(f"{field} must be a UUID") from exc
 
     @staticmethod
-    def _validate_decimal(value: Any, field: str) -> None:
-        """Validate that a field can be parsed as a decimal value.
-
-        Args:
-            value: The candidate decimal value.
-            field: The source field name used in error messages.
-
-        Raises:
-            TypeError: If the value is null.
-            InvalidOperation: If the value cannot be parsed as a Decimal.
-        """
-        if value is None:
-            raise TypeError(f"{field} must not be null")
-        Decimal(str(value))
-
-    @staticmethod
-    def _parse_gateway_time(order_data: dict[str, Any]) -> datetime:
-        """Parse the gateway timestamp from an order message.
-
-        Args:
-            order_data: The decoded order message.
-
-        Returns:
-            The parsed gateway timestamp.
-
-        Raises:
-            ValueError: If the timestamp is invalid or timezone-naive.
-        """
-        raw_gateway_time = OrderConsumer._require_string(
-            order_data, "gateway_received_at"
-        )
-        gateway_time = datetime.fromisoformat(raw_gateway_time)
-        if gateway_time.tzinfo is None:
-            raise ValueError("gateway_received_at must include a timezone")
-        return gateway_time
-
-    @staticmethod
     def _require_ticker(order_data: dict[str, Any]) -> str:
         """Return a required ticker string bounded by stock.ticker VARCHAR(20)."""
         ticker = OrderConsumer._require_string(order_data, "ticker")
@@ -254,9 +214,10 @@ class OrderConsumer:
     def _validate_order_message(self, order_data: dict[str, Any]) -> datetime:
         """Validate an order message before handing it to the engine.
 
-        This only validates the Kafka envelope and parseable field types.
-        Matching-domain validation belongs to the matching engine so those
-        failures propagate instead of being committed as skipped messages.
+        Delegates envelope validation to ``validate_order_event`` so field
+        parsing and schema checks happen once on the hot path, while keeping
+        matching-domain validation in the matching engine so rejections
+        propagate as ``OrderRejectionError``.
 
         Args:
             order_data: The decoded order message.
@@ -264,47 +225,15 @@ class OrderConsumer:
         Returns:
             The parsed gateway timestamp used for latency logging.
         """
-        validate_order_schema_version(order_data)
-        self._validate_uuid(self._require_string(order_data, "id"), "id")
-        self._validate_uuid(self._require_string(order_data, "stock_id"), "stock_id")
-        self._require_ticker(order_data)
+        for field in ("id", "stock_id"):
+            raw_value = order_data.get(field)
+            if raw_value is not None and not isinstance(raw_value, str):
+                raise TypeError(f"{field} must be a non-empty string")
         raw_user_id = order_data.get("user_id")
-        if raw_user_id is not None:
-            if not isinstance(raw_user_id, str) or not raw_user_id:
-                raise TypeError("user_id must be a non-empty UUID string")
-            self._validate_uuid(raw_user_id, "user_id")
-        raw_tif = order_data.get("time_in_force")
-        if raw_tif is not None:
-            if not isinstance(raw_tif, str):
-                raise TypeError("time_in_force must be a string or null")
-            if "\x00" in raw_tif:
-                raise ValueError("time_in_force must not contain NUL bytes")
-            if len(raw_tif) > MAX_TIME_IN_FORCE_LENGTH:
-                raise ValueError(
-                    f"time_in_force exceeds maximum length of "
-                    f"{MAX_TIME_IN_FORCE_LENGTH}"
-                )
-        raw_client_order_id = order_data.get("client_order_id")
-        if raw_client_order_id is not None:
-            if not isinstance(raw_client_order_id, str):
-                raise TypeError("client_order_id must be a string or null")
-            if "\x00" in raw_client_order_id:
-                raise ValueError("client_order_id must not contain NUL bytes")
-            if len(raw_client_order_id) > MAX_CLIENT_ORDER_ID_LENGTH:
-                raise ValueError(
-                    f"client_order_id exceeds maximum length of "
-                    f"{MAX_CLIENT_ORDER_ID_LENGTH}"
-                )
-        OrderSide(self._require_string(order_data, "side"))
-        OrderType(self._require_string(order_data, "order_type"))
-        self._validate_decimal(order_data["quantity"], "quantity")
-        if "price" not in order_data:
-            raise KeyError("price")
-        if order_data["price"] is not None:
-            self._validate_decimal(order_data["price"], "price")
-        gateway_time = self._parse_gateway_time(order_data)
+        if raw_user_id is not None and not isinstance(raw_user_id, str):
+            raise TypeError("user_id must be a non-empty UUID string")
         validate_order_event(order_data)
-        return gateway_time
+        return datetime.fromisoformat(order_data["gateway_received_at"])
 
     def _validate_cancel_message(self, order_data: dict[str, Any]) -> None:
         """Validate a cancellation message before handing it to the engine.

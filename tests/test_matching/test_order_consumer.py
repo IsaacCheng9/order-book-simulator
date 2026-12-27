@@ -196,12 +196,12 @@ async def test_missing_required_field_is_skipped_with_order_id(
     """Tests that a missing field after parsing the order ID logs the ID."""
     caplog.set_level("ERROR")
     order_id = str(uuid4())
-    # Missing gateway_received_at - KeyError after order_id is set.
+    # Missing required fields after order_id is set.
     payload = orjson.dumps({"type": "order", "id": order_id})
 
     await consumer._process_message(make_record(payload))
 
-    assert "KeyError" in caplog.text
+    assert "EventValidationError" in caplog.text
     assert f"order_id='{order_id}'" in caplog.text
 
 
@@ -280,7 +280,7 @@ async def test_invalid_order_schema_is_skipped_before_engine(
 
     await consumer._process_message(make_record(payload))
 
-    assert "stock_id must be a UUID" in caplog.text
+    assert "stock_id must be a valid UUID" in caplog.text
     engine.process_order.assert_not_awaited()
 
 

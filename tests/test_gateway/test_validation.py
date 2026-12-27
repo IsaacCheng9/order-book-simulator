@@ -287,6 +287,35 @@ def test_order_request_time_in_force_defaults_and_validation():
         )
 
 
+def test_order_request_coerces_explicit_null_time_in_force_to_gtc():
+    """Coerce explicit null time_in_force to GTC while rejecting bad values."""
+    req = OrderRequest.model_validate(
+        {
+            "user_id": uuid4(),
+            "ticker": "AAPL",
+            "type": OrderType.LIMIT,
+            "side": OrderSide.BUY,
+            "price": Decimal("100.00"),
+            "quantity": Decimal(10),
+            "time_in_force": None,
+        }
+    )
+    assert req.time_in_force is TimeInForce.GTC
+
+    with pytest.raises(ValidationError):
+        OrderRequest.model_validate(
+            {
+                "user_id": uuid4(),
+                "ticker": "AAPL",
+                "type": OrderType.LIMIT,
+                "side": OrderSide.BUY,
+                "price": Decimal("100.00"),
+                "quantity": Decimal(10),
+                "time_in_force": "",
+            }
+        )
+
+
 def test_order_request_enforces_schema_string_lengths():
     """Rejects time_in_force and client_order_id values exceeding schema limits."""
     with pytest.raises(ValidationError):

@@ -346,10 +346,18 @@ def test_create_order_defaults_and_forwards_time_in_force(test_client, monkeypat
         "quantity": "10",
     }
 
-    # Omitted time_in_force defaults to GTC.
+    # Omitted and explicit null time_in_force both default to GTC.
     resp_default = test_client.post("/v1/order-book", json=base_payload)
     assert resp_default.status_code == 200
     assert resp_default.json()["time_in_force"] == TimeInForce.GTC.value
+    assert producer.send_order.call_args.args[0]["time_in_force"] is TimeInForce.GTC
+
+    resp_null = test_client.post(
+        "/v1/order-book",
+        json={**base_payload, "time_in_force": None},
+    )
+    assert resp_null.status_code == 200
+    assert resp_null.json()["time_in_force"] == TimeInForce.GTC.value
     assert producer.send_order.call_args.args[0]["time_in_force"] is TimeInForce.GTC
 
     # Explicit IOC / FOK / DAY are forwarded cleanly.

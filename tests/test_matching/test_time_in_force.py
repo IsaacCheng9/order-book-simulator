@@ -147,9 +147,7 @@ def test_ioc_limit_full_partial_and_zero_fill(side: OrderSide) -> None:
     assert book.last_deltas == []
     assert ioc_zero["id"] not in book.order_id_to_order
     assert ioc_zero["id"] in book.processed_order_ids
-    assert book.last_order_updates == [
-        pytest.approx(book.last_order_updates[0])  # checked explicitly below
-    ]
+    assert len(book.last_order_updates) == 1
     assert book.last_order_updates[0]["status"] == OrderStatus.CANCELLED.value
     assert book.last_order_updates[0]["filled_quantity"] == "0"
     _assert_book_invariants(book)

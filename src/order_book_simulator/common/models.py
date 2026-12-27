@@ -53,6 +53,14 @@ class OrderRequest(BaseModel):
     time_in_force: TimeInForce = TimeInForce.GTC
     client_order_id: str | None = Field(default=None, max_length=100)
 
+    @field_validator("time_in_force", mode="before")
+    @classmethod
+    def _default_null_time_in_force(cls, value: Any) -> Any:
+        """Coerce explicit null time_in_force payloads to GTC."""
+        if value is None:
+            return TimeInForce.GTC
+        return value
+
     @field_validator("ticker", "time_in_force", "client_order_id", mode="before")
     @classmethod
     def _reject_nul_bytes(cls, value: Any) -> Any:
