@@ -1,4 +1,4 @@
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -29,6 +29,7 @@ from order_book_simulator.matching.delta_buffer import DeltaBuffer
 FILL_ID_NAMESPACE = UUID("6f1e9c2a-8b4d-4f10-a91e-3c7d5e2b4a01")
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 DEFAULT_MAX_RECENT_ORDER_IDS = 100_000
+DEFAULT_MAX_TRADE_HISTORY = 1_000
 
 
 def _coerce_uuid(value: UUID | str) -> UUID:
@@ -87,11 +88,14 @@ class OrderBook:
         stock_id: UUID,
         ticker: str,
         max_recent_order_ids: int = DEFAULT_MAX_RECENT_ORDER_IDS,
+        max_trade_history: int = DEFAULT_MAX_TRADE_HISTORY,
     ):
         self.stock_id: UUID = stock_id
         self.ticker: str = ticker
         self.bid_levels: SortedDict[Decimal, PriceLevel] = SortedDict(lambda x: -x)
         self.ask_levels: SortedDict[Decimal, PriceLevel] = SortedDict()
+        self.total_bid_depth: Decimal = Decimal(0)
+        self.total_ask_depth: Decimal = Decimal(0)
         # Map the order ID to the order object for O(1) look-ups, which enables
         # us to fetch order details and cancel / modify orders efficiently.
         self.order_id_to_order: dict[UUID, OrderBookEntry] = {}
@@ -100,8 +104,23 @@ class OrderBook:
             max_recent=max_recent_order_ids,
         )
         self.delta_buffer: DeltaBuffer = DeltaBuffer()
+        self.recent_trades: deque[dict[str, Any]] = deque(maxlen=max_trade_history)
         self._last_deltas: list[Delta] = []
         self._last_order_updates: list[dict[str, Any]] = []
+
+    @property
+    def best_bid(self) -> Decimal | None:
+        """Return the highest resting bid price in O(1), or None if empty."""
+        if not self.bid_levels:
+            return None
+        return self.bid_levels.peekitem(0)[0]
+
+    @property
+    def best_ask(self) -> Decimal | None:
+        """Return the lowest resting ask price in O(1), or None if empty."""
+        if not self.ask_levels:
+            return None
+        return self.ask_levels.peekitem(0)[0]
 
     @property
     def last_deltas(self) -> list[Delta]:
@@ -222,6 +241,11 @@ class OrderBook:
                 incoming_order.filled_quantity += match_quantity
                 resting_order.quantity -= match_quantity
                 resting_order.filled_quantity += match_quantity
+                level.reduce_quantity(match_quantity)
+                if is_buy:
+                    self.total_ask_depth -= match_quantity
+                else:
+                    self.total_bid_depth -= match_quantity
                 matched_resting.append(resting_order)
                 fill_id = uuid5(
                     FILL_ID_NAMESPACE,
@@ -292,6 +316,11 @@ class OrderBook:
         # Remove empty price levels.
         for price_level in levels_to_remove:
             del opposing_levels[price_level]
+        if not opposing_levels:
+            if is_buy:
+                self.total_ask_depth = Decimal(0)
+            else:
+                self.total_bid_depth = Decimal(0)
 
         for resting_order in matched_resting:
             resting_status = (
@@ -456,7 +485,11 @@ class OrderBook:
             price_level = price_levels[price]
 
             # Add the order to the price level and update the index and buffer.
-            price_level.orders[incoming_order.id] = incoming_order
+            price_level.add_order(incoming_order)
+            if is_buy:
+                self.total_bid_depth += incoming_order.quantity
+            else:
+                self.total_ask_depth += incoming_order.quantity
             self.order_id_to_order[incoming_order.id] = incoming_order
             self._record_delta(
                 DeltaType.LEVEL_UPDATE,
@@ -485,18 +518,31 @@ class OrderBook:
         )
 
         trade_timestamp = created_at.isoformat()
-        return [
-            {
-                "id": fill.id,
-                "price": fill.price,
-                "quantity": fill.quantity,
-                "buyer_order_id": fill.buyer_order_id,
-                "seller_order_id": fill.seller_order_id,
-                "stock_id": self.stock_id,
-                "timestamp": trade_timestamp,
-            }
-            for fill in fills
-        ]
+        formatted_trades: list[dict[str, Any]] = []
+        for fill in fills:
+            formatted_trades.append(
+                {
+                    "id": fill.id,
+                    "price": fill.price,
+                    "quantity": fill.quantity,
+                    "buyer_order_id": fill.buyer_order_id,
+                    "seller_order_id": fill.seller_order_id,
+                    "stock_id": self.stock_id,
+                    "timestamp": trade_timestamp,
+                }
+            )
+            self.recent_trades.append(
+                {
+                    "id": str(fill.id),
+                    "price": str(fill.price),
+                    "quantity": str(fill.quantity),
+                    "buyer_order_id": str(fill.buyer_order_id),
+                    "seller_order_id": str(fill.seller_order_id),
+                    "stock_id": str(self.stock_id),
+                    "timestamp": trade_timestamp,
+                }
+            )
+        return formatted_trades
 
     def cancel_order(
         self,
@@ -540,10 +586,19 @@ class OrderBook:
         )
         if order.price is not None and order.price in levels:
             price_level: PriceLevel = levels[order.price]
-            if normalised_id in price_level.orders:
-                del price_level.orders[normalised_id]
+            removed_order = price_level.remove_order(normalised_id)
+            if removed_order is not None:
+                if order.side == OrderSide.BUY:
+                    self.total_bid_depth -= removed_order.quantity
+                else:
+                    self.total_ask_depth -= removed_order.quantity
                 if not price_level.orders:
                     del levels[order.price]
+                    if not levels:
+                        if order.side == OrderSide.BUY:
+                            self.total_bid_depth = Decimal(0)
+                        else:
+                            self.total_ask_depth = Decimal(0)
                     self._record_delta(
                         DeltaType.LEVEL_REMOVE,
                         order.side,

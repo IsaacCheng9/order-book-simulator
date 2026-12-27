@@ -596,3 +596,55 @@ async def test_sql_trade_analytics_vwap_uses_decimal_precision():
     global_stats = await get_global_trade_analytics(mock_db)
     assert stock_stats["vwap"] == "0.10"
     assert global_stats["vwap"] == "0.10"
+
+
+@pytest.mark.asyncio
+async def test_stocks_with_orders_uses_key_only_get_active_stock_ids(
+    test_client, monkeypatch: pytest.MonkeyPatch
+):
+    """Avoid fetching or decoding order book snapshots for /stocks-with-orders."""
+    stock_id = uuid4()
+    await order_book_cache.set_order_book(stock_id, {"bids": [], "asks": []})
+
+    async def fail_get_all_order_books() -> dict[str, Any]:
+        raise AssertionError("get_all_order_books must not be called")
+
+    monkeypatch.setattr(
+        order_book_cache, "get_all_order_books", fail_get_all_order_books
+    )
+
+    response = test_client.get("/v1/market-data/stocks-with-orders")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["tickers"] == [f"STOCK_{stock_id}"]
+    assert data["stock_id_to_ticker"] == {str(stock_id): f"STOCK_{stock_id}"}
+
+
+@pytest.mark.asyncio
+async def test_lifespan_invalidates_stock_cache_after_load_all_us_stocks(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Clear stale stock_cache entries after startup stock bulk-upsert."""
+    fake_analytics_redis = AsyncMock()
+    fake_producer = AsyncMock()
+
+    async def fake_subscriber(redis_url: str) -> None:
+        del redis_url
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(gateway_app, "load_all_us_stocks", AsyncMock())
+    monkeypatch.setattr(
+        gateway_app.Redis, "from_url", lambda url, **kwargs: fake_analytics_redis
+    )
+    monkeypatch.setattr(gateway_app, "OrderProducer", lambda: fake_producer)
+    monkeypatch.setattr(gateway_app, "redis_pubsub_delta_subscriber", fake_subscriber)
+    monkeypatch.setattr(gateway_app.ws_manager, "close_all", AsyncMock())
+    monkeypatch.setattr(gateway_app.order_book_cache, "close", AsyncMock())
+
+    stale = MagicMock()
+    stale.ticker = "AAPL"
+    app_state.cache_stock(stale)
+    assert app_state.get_cached_stock("AAPL") is stale
+
+    async with gateway_app.lifespan(gateway_app.app):
+        assert app_state.get_cached_stock("AAPL") is None

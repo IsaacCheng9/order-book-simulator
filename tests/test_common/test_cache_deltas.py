@@ -1,10 +1,19 @@
+import shutil
+import subprocess
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
+import orjson
 import pytest
+from redis.asyncio import Redis
 
-from order_book_simulator.common.cache import order_book_cache
+from order_book_simulator.common.cache import (
+    _GET_DELTAS_TAIL_LUA,
+    _STORE_ORDER_BOOK_AND_DELTAS_LUA,
+    OrderBookCache,
+    order_book_cache,
+)
 from order_book_simulator.common.models import (
     Delta,
     DeltaType,
@@ -272,3 +281,650 @@ async def test_replace_order_book_and_deltas_writes_atomically(
     stored_deltas = await order_book_cache.get_deltas_since(stock_id, 0)
     assert stored_deltas is not None
     assert [d["sequence_number"] for d in stored_deltas] == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_store_order_book_and_deltas_merges_and_deduplicates_trades(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Write trades atomically with snapshot/deltas and skip on replay in O(1)."""
+    stock_id = uuid4()
+    trade_id = uuid4()
+    snapshot = {"bids": [], "asks": []}
+    deltas = [
+        Delta(
+            sequence_number=1,
+            timestamp=1001.0,
+            delta_type=DeltaType.TRADE,
+            ticker="TEST",
+            side=None,
+            price=Decimal("100.00"),
+            quantity=Decimal(5),
+            trade_id=trade_id,
+        ),
+        _make_delta(2),
+    ]
+    trades = [
+        {
+            "id": str(trade_id),
+            "price": "100.00",
+            "quantity": "5",
+            "buyer_order_id": str(uuid4()),
+            "seller_order_id": str(uuid4()),
+            "stock_id": str(stock_id),
+            "timestamp": "2026-07-26T12:00:00+00:00",
+        }
+    ]
+    transactions = _install_pipeline_spy(monkeypatch)
+
+    async def fail_on_full_scan(key: str, start: int, end: int) -> list[Any]:
+        if key == f"trades:{stock_id}" and start == 0 and end == -1:
+            raise AssertionError("trades list must not be full-scanned")
+        return []
+
+    monkeypatch.setattr(order_book_cache.redis, "lrange", fail_on_full_scan)
+
+    await order_book_cache.store_order_book_and_deltas(
+        stock_id, snapshot, deltas, trades=trades
+    )
+    assert transactions == [["set", "rpush", "ltrim", "rpush", "ltrim", "set"]]
+
+    # Replay of the same operation must skip both deltas and trades via seq watermark.
+    await order_book_cache.store_order_book_and_deltas(
+        stock_id, snapshot, deltas, trades=trades
+    )
+    assert len(transactions) == 1
+    monkeypatch.undo()
+    stored_trades = await order_book_cache.get_trades(stock_id, limit=10)
+    assert [t["id"] for t in stored_trades] == [str(trade_id)]
+
+
+@pytest.mark.asyncio
+async def test_append_trades_deduplicates_without_full_lrange_scan(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Standalone append_trades checks only the tail instead of LRANGE 0 -1."""
+    stock_id = uuid4()
+    t1 = {"id": str(uuid4()), "price": "100", "quantity": "1"}
+    t2 = {"id": str(uuid4()), "price": "101", "quantity": "2"}
+    original_lrange = order_book_cache.redis.lrange
+    lrange_calls: list[tuple[str, int, int]] = []
+
+    async def spy_lrange(key: str, start: int, end: int) -> list[Any]:
+        lrange_calls.append((key, start, end))
+        assert not (start == 0 and end == -1), "append_trades must not scan 0 -1"
+        return await original_lrange(key, start, end)  # pyrefly: ignore[not-async]
+
+    monkeypatch.setattr(order_book_cache.redis, "lrange", spy_lrange)
+
+    await order_book_cache.append_trades(stock_id, [t1])
+    await order_book_cache.append_trades(stock_id, [t1])  # Duplicate via LINDEX -1.
+    await order_book_cache.append_trades(stock_id, [t1, t2])  # Partial overlap tail.
+    await order_book_cache.append_trades(stock_id, [t1, t2])  # Duplicate batch.
+
+    # Only bounded tail ranges (never 0 -1) were used.
+    assert all(start < 0 for _, start, _ in lrange_calls)
+    monkeypatch.undo()
+    stored = await order_book_cache.get_trades(stock_id, limit=10)
+    assert [t["id"] for t in stored] == [t2["id"], t1["id"]]
+
+
+@pytest.mark.asyncio
+async def test_append_trades_sequence_number_fast_path_skips_or_appends(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Skip reads/writes when delta_seq >= sequence_number; append if newer."""
+    stock_id = uuid4()
+    await order_book_cache.redis.set(order_book_cache._get_delta_seq_key(stock_id), 5)
+
+    t1 = {"id": str(uuid4()), "price": "100", "quantity": "1"}
+    t2 = {"id": str(uuid4()), "price": "101", "quantity": "2"}
+    t3 = {"id": str(uuid4()), "price": "102", "quantity": "3"}
+
+    original_lindex = order_book_cache.redis.lindex
+    original_lrange = order_book_cache.redis.lrange
+    original_rpush = order_book_cache.redis.rpush
+    calls: list[tuple[str, Any]] = []
+
+    async def spy_lindex(key: str, index: int) -> Any:
+        calls.append(("lindex", (key, index)))
+        return await original_lindex(key, index)  # pyrefly: ignore[not-async]
+
+    async def spy_lrange(key: str, start: int, end: int) -> list[Any]:
+        calls.append(("lrange", (key, start, end)))
+        return await original_lrange(key, start, end)  # pyrefly: ignore[not-async]
+
+    async def spy_rpush(key: str, *values: Any) -> int:
+        calls.append(("rpush", (key, len(values))))
+        return await original_rpush(key, *values)  # pyrefly: ignore[not-async]
+
+    monkeypatch.setattr(order_book_cache.redis, "lindex", spy_lindex)
+    monkeypatch.setattr(order_book_cache.redis, "lrange", spy_lrange)
+    monkeypatch.setattr(order_book_cache.redis, "rpush", spy_rpush)
+
+    # current_seq (5) >= sequence_number (5 and 3): O(1) skip, zero list ops.
+    await order_book_cache.append_trades(stock_id, [t1], sequence_number=5)
+    await order_book_cache.append_trades(stock_id, [t1, t2], sequence_number=3)
+    assert calls == []
+
+    # current_seq (5) < sequence_number (6 and 7): appends proceed normally.
+    await order_book_cache.append_trades(stock_id, [t1], sequence_number=6)
+    await order_book_cache.append_trades(stock_id, [t2, t3], sequence_number=7)
+    op_names = [name for name, _ in calls]
+    assert "rpush" in op_names
+    assert op_names == ["lindex", "rpush", "lrange", "rpush"]
+
+    monkeypatch.undo()
+    stored = await order_book_cache.get_trades(stock_id, limit=10)
+    assert [t["id"] for t in stored] == [t3["id"], t2["id"], t1["id"]]
+
+
+@pytest.mark.asyncio
+async def test_get_deltas_since_with_sequence_uses_tail_slice_not_full_scan(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Fetch only the needed tail window rather than LRANGE 0 -1."""
+    stock_id = uuid4()
+    deltas = [_make_delta(seq) for seq in range(1, 51)]
+    await order_book_cache.store_deltas(stock_id, deltas)
+
+    lrange_calls: list[tuple[str, int, int]] = []
+    original_lrange = order_book_cache.redis.lrange
+
+    async def spy_lrange(key: str, start: int, end: int) -> list[Any]:
+        lrange_calls.append((key, start, end))
+        return await original_lrange(key, start, end)  # pyrefly: ignore[not-async]
+
+    monkeypatch.setattr(order_book_cache.redis, "lrange", spy_lrange)
+
+    # Up-to-date client: O(1) LINDEX/LLEN/GET only, zero LRANGE calls.
+    up_to_date, seq = await order_book_cache.get_deltas_since_with_sequence(
+        stock_id, 50
+    )
+    assert up_to_date == []
+    assert seq == 50
+    assert lrange_calls == []
+
+    # Client 3 deltas behind: bounded tail LRANGE(-4, -1), never LRANGE(0, -1).
+    tail, seq = await order_book_cache.get_deltas_since_with_sequence(stock_id, 47)
+    assert seq == 50
+    assert tail is not None
+    assert [d["sequence_number"] for d in tail] == [48, 49, 50]
+    assert lrange_calls == [(f"deltas:{stock_id}", -4, -1)]
+
+
+@pytest.mark.asyncio
+async def test_get_deltas_since_with_sequence_falls_back_safely_on_sequence_dups():
+    """Fall back to full scan if duplicate sequences make tail slice insufficient."""
+    stock_id = uuid4()
+    deltas_key = order_book_cache._get_deltas_key(stock_id)
+    seq_key = order_book_cache._get_delta_seq_key(stock_id)
+    # Construct a list with duplicate seq=4 entries so needed=(5-3+1)=3 tail
+    # elements are [4, 4, 5] and cannot prove all seq>3 entries without fallback.
+    raw_entries = [
+        orjson.dumps(_make_delta(seq).to_dict()) for seq in (1, 2, 3, 4, 4, 4, 5)
+    ]
+    await order_book_cache.redis.rpush(deltas_key, *raw_entries)  # pyrefly: ignore[not-async]
+    await order_book_cache.redis.set(seq_key, 5)
+
+    result, seq = await order_book_cache.get_deltas_since_with_sequence(stock_id, 3)
+    assert seq == 5
+    assert result is not None
+    assert [d["sequence_number"] for d in result] == [4, 4, 4, 5]
+
+
+@pytest.mark.asyncio
+async def test_store_and_get_deltas_invoke_lua_scripts_on_real_redis_subclass():
+    """Use single-round-trip Lua eval when the client is a real Redis instance."""
+
+    class _FakeRealRedis(Redis):
+        def __init__(self) -> None:
+            self.eval_calls: list[tuple[Any, ...]] = []
+
+        async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+            self.eval_calls.append((script, numkeys, keys_and_args))
+            if numkeys == 4:
+                return 2
+            d1 = orjson.dumps(_make_delta(1).to_dict())
+            d2 = orjson.dumps(_make_delta(2).to_dict())
+            return [2, 2, d1, d2, [d1, d2]]
+
+    fake_redis = _FakeRealRedis()
+    cache = OrderBookCache()
+    cache.redis = fake_redis
+    stock_id = uuid4()
+    trade_id = uuid4()
+    deltas = [
+        Delta(
+            sequence_number=1,
+            timestamp=1001.0,
+            delta_type=DeltaType.TRADE,
+            ticker="TEST",
+            side=None,
+            price=Decimal("100.00"),
+            quantity=Decimal(5),
+            trade_id=trade_id,
+        ),
+        _make_delta(2),
+    ]
+    trades = [{"id": str(trade_id), "price": "100.00", "quantity": "5"}]
+
+    await cache.store_order_book_and_deltas(
+        stock_id, {"bids": [], "asks": []}, deltas, trades=trades
+    )
+    fetched, current_seq = await cache.get_deltas_since_with_sequence(stock_id, 1)
+
+    assert len(fake_redis.eval_calls) == 2
+    assert fake_redis.eval_calls[0][1] == 4
+    assert fake_redis.eval_calls[1][1] == 2
+    assert current_seq == 2
+    assert fetched is not None
+    assert [d["sequence_number"] for d in fetched] == [2]
+
+
+@pytest.mark.parametrize(
+    (
+        "since_seq",
+        "lua_response",
+        "expect_fallback",
+        "expected_seqs",
+        "expected_current_seq",
+    ),
+    [
+        pytest.param(0, [0, 0, False, False, []], False, [], 0, id="empty-up-to-date"),
+        pytest.param(
+            2, [5, 0, False, False, []], False, None, 5, id="empty-mismatched"
+        ),
+        pytest.param(
+            5,
+            [
+                12,
+                3,
+                orjson.dumps(_make_delta(10).to_dict()),
+                orjson.dumps(_make_delta(12).to_dict()),
+                [],
+            ],
+            False,
+            None,
+            12,
+            id="evicted",
+        ),
+        pytest.param(
+            20,
+            [
+                12,
+                3,
+                orjson.dumps(_make_delta(10).to_dict()),
+                orjson.dumps(_make_delta(12).to_dict()),
+                [],
+            ],
+            False,
+            None,
+            12,
+            id="ahead",
+        ),
+        pytest.param(
+            10,
+            [
+                12,
+                2,
+                orjson.dumps(_make_delta(10).to_dict()),
+                orjson.dumps(_make_delta(11).to_dict()),
+                [],
+            ],
+            False,
+            None,
+            12,
+            id="tail-watermark-mismatch",
+        ),
+        pytest.param(
+            12,
+            [
+                12,
+                3,
+                orjson.dumps(_make_delta(10).to_dict()),
+                orjson.dumps(_make_delta(12).to_dict()),
+                [],
+            ],
+            False,
+            [],
+            12,
+            id="up-to-date",
+        ),
+        pytest.param(
+            10,
+            [
+                12,
+                3,
+                orjson.dumps(_make_delta(10).to_dict()),
+                orjson.dumps(_make_delta(12).to_dict()),
+                [],
+            ],
+            True,
+            [11, 12],
+            12,
+            id="fallback-empty-tail",
+        ),
+        pytest.param(
+            10,
+            [
+                12,
+                3,
+                orjson.dumps(_make_delta(10).to_dict()),
+                orjson.dumps(_make_delta(12).to_dict()),
+                [orjson.dumps(_make_delta(11).to_dict())],
+            ],
+            True,
+            [11, 12],
+            12,
+            id="fallback-stale-tail-tip",
+        ),
+        pytest.param(
+            3,
+            [
+                5,
+                7,
+                orjson.dumps(_make_delta(1).to_dict()),
+                orjson.dumps(_make_delta(5).to_dict()),
+                [
+                    orjson.dumps(_make_delta(4).to_dict()),
+                    orjson.dumps(_make_delta(4).to_dict()),
+                    orjson.dumps(_make_delta(5).to_dict()),
+                ],
+            ],
+            True,
+            [4, 4, 4, 5],
+            5,
+            id="fallback-insufficient-tail",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_lua_get_deltas_validate_tail_window_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    since_seq: int,
+    lua_response: list[Any],
+    expect_fallback: bool,
+    expected_seqs: list[int] | None,
+    expected_current_seq: int,
+):
+    """Exercise _validate_tail_window outcomes and Lua full-scan fallback."""
+
+    class _FakeRealRedis(Redis):
+        def __init__(self) -> None:
+            pass
+
+        async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+            del script, numkeys, keys_and_args
+            return lua_response
+
+    cache = OrderBookCache()
+    cache.redis = _FakeRealRedis()
+    stock_id = uuid4()
+
+    fallback_calls: list[tuple[str, str, int]] = []
+    fallback_result = (
+        [_make_delta(seq).to_dict() for seq in expected_seqs]
+        if expected_seqs is not None
+        else None
+    )
+
+    async def fake_full_fallback(
+        deltas_key: str, seq_key: str, sequence_number: int
+    ) -> tuple[list[dict[str, Any]] | None, int]:
+        fallback_calls.append((deltas_key, seq_key, sequence_number))
+        return fallback_result, expected_current_seq
+
+    monkeypatch.setattr(
+        cache, "_get_deltas_since_with_sequence_full", fake_full_fallback
+    )
+
+    deltas, current_seq = await cache.get_deltas_since_with_sequence(
+        stock_id, since_seq
+    )
+    assert current_seq == expected_current_seq
+    if expected_seqs is None:
+        assert deltas is None
+    else:
+        assert deltas is not None
+        assert [d["sequence_number"] for d in deltas] == expected_seqs
+    assert len(fallback_calls) == (1 if expect_fallback else 0)
+
+
+def test_order_book_cache_rejects_negative_max_trade_history():
+    """Reject negative max_trade_history bounds on OrderBookCache creation."""
+    with pytest.raises(ValueError, match="non-negative"):
+        OrderBookCache(max_trade_history=-1)
+
+
+@pytest.mark.asyncio
+async def test_max_trade_history_zero_skips_trade_writes_and_avoids_ltrim_zero(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Never push or LTRIM -0 -1 on trades when max_trade_history == 0."""
+    stock_id = uuid4()
+    trades_key = order_book_cache._get_trades_key(stock_id)
+    trade = {"id": str(uuid4()), "price": "100.00", "quantity": "5"}
+
+    # Pre-populate a stale trade to verify zero retention clears it.
+    await order_book_cache.append_trades(stock_id, [trade])
+    assert len(await order_book_cache.get_trades(stock_id, limit=10)) == 1
+
+    cache = OrderBookCache(max_trade_history=0)
+    cache.redis = order_book_cache.redis
+
+    original_rpush = cache.redis.rpush
+    original_ltrim = cache.redis.ltrim
+
+    async def guard_rpush(key: str, *values: Any) -> int:
+        assert key != trades_key, "must not RPUSH trades when max_trade_history == 0"
+        return await original_rpush(key, *values)  # pyrefly: ignore[not-async]
+
+    async def guard_ltrim(key: str, start: int, end: int) -> None:
+        assert key != trades_key, "must not LTRIM trades when max_trade_history == 0"
+        await original_ltrim(key, start, end)  # pyrefly: ignore[not-async]
+
+    monkeypatch.setattr(cache.redis, "rpush", guard_rpush)
+    monkeypatch.setattr(cache.redis, "ltrim", guard_ltrim)
+
+    await cache.append_trades(stock_id, [trade])
+    assert await cache.get_trades(stock_id, limit=10) == []
+
+    # store_order_book_and_deltas with deltas skips trade RPUSH/LTRIM.
+    snapshot = {"bids": [], "asks": []}
+    await cache.store_order_book_and_deltas(
+        stock_id, snapshot, [_make_delta(1)], trades=[trade]
+    )
+    assert await cache.get_trades(stock_id, limit=10) == []
+    stored_book, stored_seq = await cache.get_order_book_with_sequence(stock_id)
+    assert stored_book == snapshot
+    assert stored_seq == 1
+
+    # store_order_book_and_deltas without new deltas still avoids trade writes.
+    await cache.store_order_book_and_deltas(stock_id, snapshot, [], trades=[trade])
+    assert await cache.get_trades(stock_id, limit=10) == []
+
+    # Real Redis Lua path omits trades (num_trades=0, max_trade_history=0).
+    class _FakeRealRedis(Redis):
+        def __init__(self) -> None:
+            self.eval_calls: list[tuple[Any, ...]] = []
+
+        async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+            self.eval_calls.append((script, numkeys, keys_and_args))
+            return 2
+
+    fake_redis = _FakeRealRedis()
+    lua_cache = OrderBookCache(max_trade_history=0)
+    lua_cache.redis = fake_redis
+    await lua_cache.store_order_book_and_deltas(
+        stock_id, snapshot, [_make_delta(2)], trades=[trade]
+    )
+    assert len(fake_redis.eval_calls) == 1
+    _, numkeys, keys_and_args = fake_redis.eval_calls[0]
+    assert numkeys == 4
+    # ARGV layout after 4 KEYS: snapshot, max_delta_history, max_trade_history,
+    # num_deltas, num_trades, ...
+    assert keys_and_args[6] == 0
+    assert keys_and_args[8] == 0
+
+
+@pytest.mark.skipif(shutil.which("luajit") is None, reason="luajit not installed")
+def test_lua_scripts_syntax_and_runtime_guards_with_luajit():
+    """Verify Lua scripts skip LRANGE on eviction and LTRIM -0 on 0 cap."""
+    harness = r"""
+local get_tail_fn = assert(loadstring(arg[1]))
+local store_fn = assert(loadstring(arg[2]))
+
+local function make_redis(state)
+    local calls = {}
+    local r = {}
+    function r.call(cmd, ...)
+        local a = {...}
+        calls[#calls + 1] = {cmd, unpack(a)}
+        if cmd == 'GET' then
+            return state.kv[a[1]]
+        elseif cmd == 'SET' then
+            state.kv[a[1]] = a[2]
+            return 'OK'
+        elseif cmd == 'DEL' then
+            state.kv[a[1]] = nil
+            state.lists[a[1]] = nil
+            return 1
+        elseif cmd == 'LLEN' then
+            local lst = state.lists[a[1]]
+            return lst and #lst or 0
+        elseif cmd == 'LINDEX' then
+            local lst = state.lists[a[1]]
+            if not lst or #lst == 0 then return false end
+            local idx = a[2]
+            if idx < 0 then idx = #lst + idx + 1 else idx = idx + 1 end
+            return lst[idx] or false
+        elseif cmd == 'LRANGE' then
+            local lst = state.lists[a[1]] or {}
+            local s, e = a[2], a[3]
+            if s < 0 then s = math.max(1, #lst + s + 1) else s = s + 1 end
+            if e < 0 then e = #lst + e + 1 else e = e + 1 end
+            local out = {}
+            for i = s, math.min(e, #lst) do out[#out + 1] = lst[i] end
+            return out
+        elseif cmd == 'RPUSH' then
+            local key = a[1]
+            state.lists[key] = state.lists[key] or {}
+            local lst = state.lists[key]
+            for i = 2, #a do lst[#lst + 1] = a[i] end
+            return #lst
+        elseif cmd == 'LTRIM' then
+            local key = a[1]
+            local lst = state.lists[key] or {}
+            local s, e = a[2], a[3]
+            if s < 0 then s = math.max(1, #lst + s + 1) else s = s + 1 end
+            if e < 0 then e = #lst + e + 1 else e = e + 1 end
+            local out = {}
+            for i = s, math.min(e, #lst) do out[#out + 1] = lst[i] end
+            state.lists[key] = out
+            return 'OK'
+        end
+        error('unexpected cmd: ' .. tostring(cmd))
+    end
+    return r, calls
+end
+
+local function has_cmd(calls, cmd, key)
+    for _, c in ipairs(calls) do
+        if c[1] == cmd and (key == nil or c[2] == key) then
+            return true
+        end
+    end
+    return false
+end
+
+-- 1. Evicted client (since_seq=5, oldest=10) must NOT invoke LRANGE.
+local state1 = {
+    kv = {['seq'] = '12'},
+    lists = {['deltas'] = {
+        '{"sequence_number":10}',
+        '{"sequence_number":11}',
+        '{"sequence_number":12}',
+    }},
+}
+redis, calls = make_redis(state1)
+KEYS = {'deltas', 'seq'}
+ARGV = {'5'}
+local res1 = get_tail_fn()
+assert(res1[1] == 12 and res1[2] == 3 and #res1[5] == 0)
+assert(not has_cmd(calls, 'LRANGE'), 'evicted client must skip LRANGE')
+
+-- 2. Watermark/latest mismatch (latest=11, current_seq=12) must NOT invoke LRANGE.
+local state2 = {
+    kv = {['seq'] = '12'},
+    lists = {['deltas'] = {
+        '{"sequence_number":10}',
+        '{"sequence_number":11}',
+    }},
+}
+redis, calls = make_redis(state2)
+KEYS = {'deltas', 'seq'}
+ARGV = {'10'}
+local res2 = get_tail_fn()
+assert(res2[1] == 12 and res2[2] == 2 and #res2[5] == 0)
+assert(not has_cmd(calls, 'LRANGE'), 'latest mismatch must skip LRANGE')
+
+-- 3. Boundary non-evicted client (since_seq=9, oldest=10) MUST invoke LRANGE.
+redis, calls = make_redis(state1)
+KEYS = {'deltas', 'seq'}
+ARGV = {'9'}
+local res3 = get_tail_fn()
+assert(res3[1] == 12 and res3[2] == 3 and #res3[5] == 3)
+assert(has_cmd(calls, 'LRANGE'), 'non-evicted boundary client must call LRANGE')
+
+-- 4. Evicted check also works via cjson.decode and falls back on pcall error.
+cjson = {
+    decode = function(raw)
+        local n = string.match(raw, '"sequence_number"%s*:%s*(-?%d+)')
+        return {sequence_number = tonumber(n)}
+    end,
+}
+redis, calls = make_redis(state1)
+KEYS = {'deltas', 'seq'}
+ARGV = {'5'}
+local res_cjson = get_tail_fn()
+assert(res_cjson[1] == 12 and res_cjson[2] == 3 and #res_cjson[5] == 0)
+assert(not has_cmd(calls, 'LRANGE'), 'cjson evicted client must skip LRANGE')
+
+cjson = { decode = function() error('decode failed') end }
+redis, calls = make_redis(state1)
+KEYS = {'deltas', 'seq'}
+ARGV = {'5'}
+local res_pcall_fb = get_tail_fn()
+assert(res_pcall_fb[1] == 12 and res_pcall_fb[2] == 3 and #res_pcall_fb[5] == 0)
+assert(not has_cmd(calls, 'LRANGE'), 'pcall fallback must still skip LRANGE')
+cjson = nil
+
+-- 5. Store Lua with max_trade_history=0 deletes trades_key and avoids RPUSH/LTRIM.
+local state4 = {
+    kv = {['seq'] = '0'},
+    lists = {['trades'] = {'{"id":"stale"}'}},
+}
+redis, calls = make_redis(state4)
+KEYS = {'book', 'deltas', 'seq', 'trades'}
+ARGV = {'{}', '2000', '0', '1', '1', '1', '{"sequence_number":1}', '1', '{"id":"t1"}'}
+local latest = store_fn()
+assert(latest == 1)
+assert(has_cmd(calls, 'DEL', 'trades'), 'max_trade_history=0 must DEL trades')
+assert(not has_cmd(calls, 'RPUSH', 'trades'), 'max_trade_history=0 must not RPUSH')
+assert(not has_cmd(calls, 'LTRIM', 'trades'), 'max_trade_history=0 must not LTRIM')
+assert(state4.lists['trades'] == nil)
+"""
+    proc = subprocess.run(
+        [
+            "luajit",
+            "-",
+            _GET_DELTAS_TAIL_LUA,
+            _STORE_ORDER_BOOK_AND_DELTAS_LUA,
+        ],
+        input=harness,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"luajit failed: {proc.stderr or proc.stdout}"

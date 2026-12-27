@@ -4,7 +4,12 @@ from uuid import uuid4
 
 import pytest
 
-from order_book_simulator.common.models import OrderSide, OrderType
+from order_book_simulator.common.models import (
+    OrderBookEntry,
+    OrderSide,
+    OrderType,
+    PriceLevel,
+)
 from order_book_simulator.matching.order_book import OrderBook, OrderRejectionError
 
 
@@ -474,3 +479,158 @@ def test_order_book_rejects_over_padded_decimals_deterministically(
     assert not order_book.bid_levels
     assert not order_book.ask_levels
     assert order_book.delta_buffer.current_sequence == 0
+
+
+def test_incremental_price_level_and_book_depths_across_lifecycle(
+    order_book: OrderBook,
+) -> None:
+    """Maintain PriceLevel.total_quantity, book depths, and top-of-book in O(1)."""
+    assert order_book.best_bid is None
+    assert order_book.best_ask is None
+    assert order_book.total_bid_depth == Decimal(0)
+    assert order_book.total_ask_depth == Decimal(0)
+
+    # Add resting bids across two levels (two orders at 100.00, one at 99.50).
+    bid1 = create_order(price=Decimal("100.00"), quantity=Decimal("10.5"))
+    bid2 = create_order(price=Decimal("100.00"), quantity=Decimal("4.5"))
+    bid3 = create_order(price=Decimal("99.50"), quantity=Decimal(20))
+    order_book.add_order(bid1)
+    order_book.add_order(bid2)
+    order_book.add_order(bid3)
+
+    assert order_book.best_bid == Decimal("100.00")
+    assert order_book.bid_levels[Decimal("100.00")].total_quantity == Decimal("15.0")
+    assert order_book.bid_levels[Decimal("100.00")].quantity == Decimal("15.0")
+    assert order_book.total_bid_depth == Decimal("35.0")
+
+    # Add resting asks across two levels.
+    ask1 = create_order(
+        price=Decimal("101.00"), quantity=Decimal(8), side=OrderSide.SELL
+    )
+    ask2 = create_order(
+        price=Decimal("102.00"), quantity=Decimal(12), side=OrderSide.SELL
+    )
+    order_book.add_order(ask1)
+    order_book.add_order(ask2)
+
+    assert order_book.best_ask == Decimal("101.00")
+    assert order_book.total_ask_depth == Decimal(20)
+
+    # Partial fill against bid1 (matches 6 of 10.5).
+    partial_sell = create_order(
+        price=Decimal("100.00"), quantity=Decimal(6), side=OrderSide.SELL
+    )
+    order_book.add_order(partial_sell)
+    assert order_book.bid_levels[Decimal("100.00")].total_quantity == Decimal("9.0")
+    assert order_book.total_bid_depth == Decimal("29.0")
+    assert order_book.best_bid == Decimal("100.00")
+
+    # Full sweep of 100.00 bid level plus partial fill into 99.50 (matches 9 + 5).
+    sweep_sell = create_order(
+        price=Decimal("99.50"), quantity=Decimal(14), side=OrderSide.SELL
+    )
+    order_book.add_order(sweep_sell)
+    assert Decimal("100.00") not in order_book.bid_levels
+    assert order_book.best_bid == Decimal("99.50")
+    assert order_book.bid_levels[Decimal("99.50")].total_quantity == Decimal(15)
+    assert order_book.total_bid_depth == Decimal("15.0")
+
+    # Cancel remaining bid and all asks; depths reset cleanly to exact Decimal(0).
+    assert order_book.cancel_order(bid3["id"]) is True
+    assert order_book.best_bid is None
+    assert order_book.total_bid_depth == Decimal(0)
+    assert str(order_book.total_bid_depth) == "0"
+
+    assert order_book.cancel_order(ask1["id"]) is True
+    assert order_book.best_ask == Decimal("102.00")
+    assert order_book.total_ask_depth == Decimal(12)
+
+    assert order_book.cancel_order(ask2["id"]) is True
+    assert order_book.best_ask is None
+    assert order_book.total_ask_depth == Decimal(0)
+    assert str(order_book.total_ask_depth) == "0"
+
+
+def test_price_level_post_init_computes_total_quantity_for_existing_orders() -> None:
+    """Compute total_quantity in __post_init__ when orders dict is pre-populated."""
+    entry1 = OrderBookEntry(
+        id=uuid4(),
+        order_type=OrderType.LIMIT,
+        side=OrderSide.BUY,
+        quantity=Decimal("3.25"),
+        price=Decimal("50.00"),
+        entry_time=1,
+    )
+    entry2 = OrderBookEntry(
+        id=uuid4(),
+        order_type=OrderType.LIMIT,
+        side=OrderSide.BUY,
+        quantity=Decimal("6.75"),
+        price=Decimal("50.00"),
+        entry_time=2,
+    )
+    level = PriceLevel(
+        price=Decimal("50.00"),
+        orders={entry1.id: entry1, entry2.id: entry2},
+    )
+    assert level.total_quantity == Decimal("10.00")
+    assert level.quantity == Decimal("10.00")
+
+
+def test_price_level_add_order_overwriting_existing_id_updates_total_quantity() -> None:
+    """Replace an existing order ID without double-counting total_quantity."""
+    shared_id = uuid4()
+    other_id = uuid4()
+    level = PriceLevel(price=Decimal("100.00"))
+
+    level.add_order(
+        OrderBookEntry(
+            id=shared_id,
+            order_type=OrderType.LIMIT,
+            side=OrderSide.BUY,
+            quantity=Decimal("10.00"),
+            price=Decimal("100.00"),
+            entry_time=1,
+        )
+    )
+    level.add_order(
+        OrderBookEntry(
+            id=other_id,
+            order_type=OrderType.LIMIT,
+            side=OrderSide.BUY,
+            quantity=Decimal("5.00"),
+            price=Decimal("100.00"),
+            entry_time=2,
+        )
+    )
+    assert level.total_quantity == Decimal("15.00")
+    assert level.order_count == 2
+
+    # Overwriting shared_id with a smaller quantity replaces its contribution.
+    level.add_order(
+        OrderBookEntry(
+            id=shared_id,
+            order_type=OrderType.LIMIT,
+            side=OrderSide.BUY,
+            quantity=Decimal("3.50"),
+            price=Decimal("100.00"),
+            entry_time=3,
+        )
+    )
+    assert level.total_quantity == Decimal("8.50")
+    assert level.quantity == Decimal("8.50")
+    assert level.order_count == 2
+
+    # Overwriting with a larger quantity still keeps exact resting total.
+    level.add_order(
+        OrderBookEntry(
+            id=shared_id,
+            order_type=OrderType.LIMIT,
+            side=OrderSide.BUY,
+            quantity=Decimal("12.25"),
+            price=Decimal("100.00"),
+            entry_time=4,
+        )
+    )
+    assert level.total_quantity == Decimal("17.25")
+    assert level.order_count == 2

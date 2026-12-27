@@ -14,11 +14,32 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import DECIMAL, Uuid, bindparam, text
 
 from order_book_simulator.database.connection import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
+
+STOCK_UPSERT_BATCH_SIZE = 500
+
+_UPSERT_STOCK_SQL = text("""
+    INSERT INTO stock (
+        id, ticker, company_name, min_order_size,
+        max_order_size, price_precision
+    ) VALUES (
+        :id, :ticker, :company_name, :min_order_size,
+        :max_order_size, :price_precision
+    ) ON CONFLICT (ticker) DO UPDATE SET
+        company_name = EXCLUDED.company_name,
+        min_order_size = EXCLUDED.min_order_size,
+        max_order_size = EXCLUDED.max_order_size,
+        price_precision = EXCLUDED.price_precision,
+        updated_at = CURRENT_TIMESTAMP
+""").bindparams(
+    bindparam("id", type_=Uuid),
+    bindparam("min_order_size", type_=DECIMAL(20, 8)),
+    bindparam("max_order_size", type_=DECIMAL(20, 8)),
+)
 
 
 class StockLoader:
@@ -59,7 +80,7 @@ class StockLoader:
                         "max_order_size": Decimal(1_000_000),
                         "price_precision": price_precision,
                     }
-                    logger.info(
+                    logger.debug(
                         f"Loaded NASDAQ data for {ticker} at ${last_sale:.6f} with precision {price_precision}"
                     )
                 except (ValueError, KeyError) as e:
@@ -67,39 +88,26 @@ class StockLoader:
 
         logger.info(f"Loaded {len(self.stocks)} stocks from NASDAQ")
 
-    async def insert_stocks_into_db(self) -> None:
-        """Load all stocks and insert them into the database."""
+    async def insert_stocks_into_db(
+        self, batch_size: int = STOCK_UPSERT_BATCH_SIZE
+    ) -> None:
+        """Load all stocks and bulk-upsert them into the database in batches."""
         self.get_stocks()
-        logger.info(f"Total of {len(self.stocks)} stocks to process")
+        stock_rows = list(self.stocks.values())
+        logger.info(f"Total of {len(stock_rows)} stocks to process")
+        if not stock_rows:
+            return
 
         async with AsyncSessionLocal() as session, session.begin():
             try:
-                for stock in self.stocks.values():
-                    try:
-                        await session.execute(
-                            text("""
-                                INSERT INTO stock (
-                                    id, ticker, company_name, min_order_size, 
-                                    max_order_size, price_precision
-                                ) VALUES (
-                                    :id, :ticker, :company_name, :min_order_size,
-                                    :max_order_size, :price_precision
-                                ) ON CONFLICT (ticker) DO UPDATE SET
-                                    company_name = EXCLUDED.company_name,
-                                    min_order_size = EXCLUDED.min_order_size,
-                                    max_order_size = EXCLUDED.max_order_size,
-                                    price_precision = EXCLUDED.price_precision,
-                                    updated_at = CURRENT_TIMESTAMP
-                                """),
-                            stock,
-                        )
-                        logger.info(f"Initialised/updated stock {stock['ticker']}")
-                    except Exception as e:
-                        logger.error(f"Error processing stock {stock['ticker']}: {e}")
-                        raise  # Re-raise to trigger rollback
+                for start in range(0, len(stock_rows), batch_size):
+                    batch = stock_rows[start : start + batch_size]
+                    await session.execute(_UPSERT_STOCK_SQL, batch)
             except Exception as e:
                 logger.error(f"Database transaction failed: {e}")
                 raise  # Session.begin() will handle rollback
+
+        logger.info(f"Initialised/updated {len(stock_rows)} stocks")
 
 
 async def load_all_us_stocks():

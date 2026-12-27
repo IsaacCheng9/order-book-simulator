@@ -1,6 +1,7 @@
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
+import orjson
 import pytest
 from fastapi import WebSocketDisconnect
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -34,9 +35,9 @@ def mock_client_cls(monkeypatch):
 
 
 def _mock_ws() -> AsyncMock:
-    """Creates a mock WebSocket with an async send_json."""
+    """Creates a mock WebSocket with an async send_text."""
     ws = AsyncMock()
-    ws.send_json = AsyncMock()
+    ws.send_text = AsyncMock()
     return ws
 
 
@@ -130,8 +131,9 @@ def test_broadcast_enqueues_to_all_subscribers(manager):
     message = {"type": "deltas", "data": []}
     manager.broadcast(message, "AAPL")
 
-    client1.enqueue.assert_called_once_with(message)
-    client2.enqueue.assert_called_once_with(message)
+    expected_text = orjson.dumps(message, default=str).decode("utf-8")
+    client1.enqueue.assert_called_once_with(message, serialised=expected_text)
+    client2.enqueue.assert_called_once_with(message, serialised=expected_text)
 
 
 def test_broadcast_does_not_send_to_other_tickers(manager):
@@ -172,7 +174,9 @@ async def test_client_connection_enqueue_and_send():
     # Let the sender task process the message.
     await asyncio.sleep(0.01)
 
-    ws.send_json.assert_called_once_with(message)
+    ws.send_text.assert_called_once_with(
+        orjson.dumps(message, default=str).decode("utf-8")
+    )
     await client.close()
 
 
@@ -180,8 +184,8 @@ async def test_client_connection_enqueue_and_send():
 async def test_client_connection_enqueue_full_queue():
     """Tests that enqueue returns False when the queue is full."""
     ws = _mock_ws()
-    # Pause send_json so the queue fills up.
-    ws.send_json = AsyncMock(side_effect=lambda _: asyncio.sleep(10))
+    # Pause send_text so the queue fills up.
+    ws.send_text = AsyncMock(side_effect=lambda _: asyncio.sleep(10))
     client = ClientConnection(ws, max_queue_size=2)
 
     assert client.enqueue({"seq": 1}) is True
@@ -194,9 +198,9 @@ async def test_client_connection_enqueue_full_queue():
 
 @pytest.mark.asyncio
 async def test_client_connection_send_loop_exits_on_dead_ws():
-    """Tests that the sender task exits when send_json raises."""
+    """Tests that the sender task exits when send_text raises."""
     ws = _mock_ws()
-    ws.send_json.side_effect = WebSocketDisconnect()
+    ws.send_text.side_effect = WebSocketDisconnect()
     client = ClientConnection(ws)
 
     client.enqueue({"type": "deltas"})
@@ -212,7 +216,7 @@ async def test_overflow_disconnects_slow_consumer_and_unregisters():
     """Disconnects overflowing clients with code 1008 and removes them."""
     manager = WebSocketConnectionManager()
     ws = _mock_ws()
-    ws.send_json = AsyncMock(side_effect=lambda _: asyncio.sleep(10))
+    ws.send_text = AsyncMock(side_effect=lambda _: asyncio.sleep(10))
     ws.close = AsyncMock()
     client = ClientConnection(
         ws,
@@ -251,13 +255,16 @@ async def test_bootstrap_buffer_flushes_only_newer_deltas():
         }
     )
     await asyncio.sleep(0.01)
-    ws.send_json.assert_not_called()
+    ws.send_text.assert_not_called()
 
     assert client.complete_bootstrap(baseline_sequence=2) is True
     await asyncio.sleep(0.01)
 
-    ws.send_json.assert_awaited_once_with(
-        {"type": "deltas", "data": [{"sequence_number": 3}]}
+    ws.send_text.assert_awaited_once_with(
+        orjson.dumps(
+            {"type": "deltas", "data": [{"sequence_number": 3}]},
+            default=str,
+        ).decode("utf-8")
     )
     await client.close()
 
@@ -442,10 +449,11 @@ async def test_redis_pubsub_drop_disconnects_connected_clients_with_1011(
 
     ws.close = AsyncMock(side_effect=close_initial)
 
-    async def record_send(message: dict) -> None:
+    async def record_send(message: str) -> None:
+        del message
         first_delta_sent.set()
 
-    ws.send_json = AsyncMock(side_effect=record_send)
+    ws.send_text = AsyncMock(side_effect=record_send)
 
     ws_mid_outage = _mock_ws()
 
@@ -523,8 +531,11 @@ async def test_redis_pubsub_drop_disconnects_connected_clients_with_1011(
         await asyncio.wait_for(recovered.wait(), timeout=1.0)
         await asyncio.wait_for(ws_closed.wait(), timeout=1.0)
         await asyncio.wait_for(mid_outage_closed.wait(), timeout=1.0)
-        ws.send_json.assert_awaited_once_with(
-            {"type": "deltas", "data": [{"sequence_number": 1}]}
+        ws.send_text.assert_awaited_once_with(
+            orjson.dumps(
+                {"type": "deltas", "data": [{"sequence_number": 1}]},
+                default=str,
+            ).decode("utf-8")
         )
         ws.close.assert_awaited_once_with(
             code=1011,
@@ -911,10 +922,11 @@ async def test_redis_pubsub_initial_psubscribe_ack_closes_pre_ack_clients_with_1
 
     ws_post_ack = _mock_ws()
 
-    async def send_post_ack(message: dict) -> None:
+    async def send_post_ack(message: str) -> None:
+        del message
         live_delta_sent.set()
 
-    ws_post_ack.send_json = AsyncMock(side_effect=send_post_ack)
+    ws_post_ack.send_text = AsyncMock(side_effect=send_post_ack)
 
     class FakePubSub:
         def __init__(self) -> None:
@@ -983,14 +995,17 @@ async def test_redis_pubsub_initial_psubscribe_ack_closes_pre_ack_clients_with_1
             code=STREAM_INTERRUPTED_CLOSE_CODE,
             reason=STREAM_INTERRUPTED_CLOSE_REASON,
         )
-        ws_pre_ack.send_json.assert_not_awaited()
+        ws_pre_ack.send_text.assert_not_awaited()
 
         # Clients subscribed after initial ack receive live deltas normally.
         isolated_manager.subscribe(ws_post_ack, "AAPL")
         allow_live_delta.set()
         await asyncio.wait_for(live_delta_sent.wait(), timeout=1.0)
-        ws_post_ack.send_json.assert_awaited_once_with(
-            {"type": "deltas", "data": [{"sequence_number": 9}]}
+        ws_post_ack.send_text.assert_awaited_once_with(
+            orjson.dumps(
+                {"type": "deltas", "data": [{"sequence_number": 9}]},
+                default=str,
+            ).decode("utf-8")
         )
     finally:
         task.cancel()
@@ -1058,10 +1073,11 @@ async def test_redis_pubsub_real_redis_idle_and_stalled_reconnect_bounded_by_tim
 
     ws_after_recovery = _mock_ws()
 
-    async def send_after_recovery(message: dict) -> None:
+    async def send_after_recovery(message: str) -> None:
+        del message
         post_recovery_delta.set()
 
-    ws_after_recovery.send_json = AsyncMock(side_effect=send_after_recovery)
+    ws_after_recovery.send_text = AsyncMock(side_effect=send_after_recovery)
 
     async def handle_client(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -1187,8 +1203,11 @@ async def test_redis_pubsub_real_redis_idle_and_stalled_reconnect_bounded_by_tim
         isolated_manager.subscribe(ws_after_recovery, "AAPL")
         publish_conn3_delta.set()
         await asyncio.wait_for(post_recovery_delta.wait(), timeout=2.0)
-        ws_after_recovery.send_json.assert_awaited_once_with(
-            {"type": "deltas", "data": [{"sequence_number": 42}]}
+        ws_after_recovery.send_text.assert_awaited_once_with(
+            orjson.dumps(
+                {"type": "deltas", "data": [{"sequence_number": 42}]},
+                default=str,
+            ).decode("utf-8")
         )
     finally:
         release_stalled.set()
@@ -1202,3 +1221,114 @@ async def test_redis_pubsub_real_redis_idle_and_stalled_reconnect_bounded_by_tim
             await asyncio.gather(*handler_tasks, return_exceptions=True)
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_broadcast_serialises_once_with_orjson_and_sends_text_to_all(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Serialise live broadcast payload once across N subscribers via send_text."""
+    manager = WebSocketConnectionManager()
+    sent_payloads: list[str] = []
+
+    def _make_recording_ws() -> AsyncMock:
+        ws = _mock_ws()
+
+        async def _record(text_payload: str) -> None:
+            sent_payloads.append(text_payload)
+
+        ws.send_text = AsyncMock(side_effect=_record)
+        return ws
+
+    sockets = [_make_recording_ws() for _ in range(5)]
+    for ws in sockets:
+        manager.subscribe(ws, "AAPL")
+
+    serialise_calls = 0
+    original_serialise = ws_manager_module._serialise_ws_payload
+
+    def spy_serialise(message: dict) -> str:
+        nonlocal serialise_calls
+        serialise_calls += 1
+        return original_serialise(message)
+
+    monkeypatch.setattr(ws_manager_module, "_serialise_ws_payload", spy_serialise)
+
+    message = {"type": "deltas", "data": [{"sequence_number": 7, "price": "100.00"}]}
+    manager.broadcast(message, "AAPL")
+    await asyncio.sleep(0.02)
+
+    assert serialise_calls == 1
+    assert len(sent_payloads) == 5
+    # Every subscriber receives the exact same pre-serialised JSON text.
+    assert len({id(payload) for payload in sent_payloads}) == 1
+    assert orjson.loads(sent_payloads[0]) == message
+    for ws in sockets:
+        ws.send_json.assert_not_called()
+    await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_complete_bootstrap_reuses_pre_serialised_payload_unless_filtered(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Reuse broadcast JSON for unfiltered batches; re-encode only filtered."""
+    manager = WebSocketConnectionManager()
+    sent_payloads: list[str] = []
+    ws = _mock_ws()
+
+    async def _record_send(text_payload: str) -> None:
+        sent_payloads.append(text_payload)
+
+    ws.send_text = AsyncMock(side_effect=_record_send)
+    client = manager.subscribe(ws, "AAPL", bootstrap=True)
+
+    serialise_calls: list[tuple[dict, str]] = []
+    original_serialise = ws_manager_module._serialise_ws_payload
+
+    def spy_serialise(message: dict) -> str:
+        encoded = original_serialise(message)
+        serialise_calls.append((message, encoded))
+        return encoded
+
+    monkeypatch.setattr(ws_manager_module, "_serialise_ws_payload", spy_serialise)
+
+    all_newer_batch = {
+        "type": "deltas",
+        "data": [{"sequence_number": 6}, {"sequence_number": 7}],
+    }
+    mixed_batch = {
+        "type": "deltas",
+        "data": [{"sequence_number": 4}, {"sequence_number": 8}],
+    }
+    non_delta_message = {"type": "heartbeat", "ts": 123}
+
+    try:
+        manager.broadcast(all_newer_batch, "AAPL")
+        manager.broadcast(mixed_batch, "AAPL")
+        manager.broadcast(non_delta_message, "AAPL")
+
+        assert len(serialise_calls) == 3
+        assert sent_payloads == []
+        pre_serialised_all_newer = serialise_calls[0][1]
+        pre_serialised_non_delta = serialise_calls[2][1]
+
+        assert manager.complete_bootstrap(ws, "AAPL", baseline_sequence=5) is True
+        await asyncio.wait_for(client.queue.join(), timeout=1.0)
+
+        # Only the partially filtered mixed batch is re-serialised on flush;
+        # the all-newer delta batch and non-delta message reuse broadcast text.
+        assert len(serialise_calls) == 4
+        assert serialise_calls[3][0] == {
+            "type": "deltas",
+            "data": [{"sequence_number": 8}],
+        }
+        assert len(sent_payloads) == 3
+        assert sent_payloads[0] is pre_serialised_all_newer
+        assert orjson.loads(sent_payloads[1]) == {
+            "type": "deltas",
+            "data": [{"sequence_number": 8}],
+        }
+        assert sent_payloads[2] is pre_serialised_non_delta
+    finally:
+        await manager.close_all()

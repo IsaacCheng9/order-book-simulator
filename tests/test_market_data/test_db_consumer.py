@@ -1,16 +1,24 @@
 import asyncio
 import time
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import orjson
 import pytest
 from aiokafka import AIOKafkaConsumer, ConsumerRecord, TopicPartition
+from sqlalchemy import event as sa_event
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from order_book_simulator.database.db_models import Base
 from order_book_simulator.market_data import db_consumer as db_consumer_module
 from order_book_simulator.market_data.db_consumer import MarketDataDBConsumer
+from order_book_simulator.market_data.persistence import coalesce_order_updates
 
 
 class StopPolling(Exception):
@@ -154,18 +162,25 @@ def mock_db(monkeypatch):
     mock_session.begin.return_value.__aexit__ = AsyncMock(return_value=None)
 
     mock_factory = MagicMock(return_value=mock_session)
-    mock_persist_order = AsyncMock()
-    mock_persist_trades = AsyncMock()
+
+    async def _fake_persist_orders(orders: list[dict[str, Any]], session: Any):
+        del session
+        return {UUID(str(order["id"])) for order in orders}
+
+    mock_persist_orders = AsyncMock(side_effect=_fake_persist_orders)
+    mock_persist_trades_batch = AsyncMock()
 
     monkeypatch.setattr(db_consumer_module, "AsyncSessionLocal", mock_factory)
-    monkeypatch.setattr(db_consumer_module, "persist_order", mock_persist_order)
-    monkeypatch.setattr(db_consumer_module, "persist_trades", mock_persist_trades)
+    monkeypatch.setattr(db_consumer_module, "persist_orders", mock_persist_orders)
+    monkeypatch.setattr(
+        db_consumer_module, "persist_trades_batch", mock_persist_trades_batch
+    )
 
     return SimpleNamespace(
         factory=mock_factory,
         session=mock_session,
-        persist_order=mock_persist_order,
-        persist_trades=mock_persist_trades,
+        persist_orders=mock_persist_orders,
+        persist_trades_batch=mock_persist_trades_batch,
     )
 
 
@@ -187,9 +202,10 @@ async def test_flush_batch_persists_market_data(consumer, mock_db):
 
     await consumer._flush_batch()
 
-    assert mock_db.persist_order.call_count == 2
-    # No trades in test data, so persist_trades should not be called.
-    mock_db.persist_trades.assert_not_called()
+    mock_db.persist_orders.assert_awaited_once()
+    assert len(mock_db.persist_orders.await_args.args[0]) == 2
+    # No trades in test data, so persist_trades_batch should not be called.
+    mock_db.persist_trades_batch.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -210,8 +226,8 @@ async def test_flush_batch_persists_trades_when_present(consumer, mock_db):
 
     await consumer._flush_batch()
 
-    mock_db.persist_order.assert_called_once()
-    mock_db.persist_trades.assert_called_once()
+    mock_db.persist_orders.assert_awaited_once()
+    mock_db.persist_trades_batch.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -249,7 +265,7 @@ async def test_flush_batch_raises_and_retains_batch_on_db_error(consumer, mock_d
     consumer.batch = [create_market_data()]
     topic_partition = TopicPartition("market-data", 0)
     consumer.pending_offsets = {topic_partition: 43}
-    mock_db.persist_order.side_effect = Exception("DB error")
+    mock_db.persist_orders.side_effect = Exception("DB error")
 
     with pytest.raises(Exception, match="DB error"):
         await consumer._flush_batch()
@@ -269,11 +285,11 @@ async def test_flush_batch_retries_before_success(mock_db):
         retry_backoff_ms=0,
     )
     consumer.batch = [create_market_data()]
-    mock_db.persist_order.side_effect = [Exception("transient"), None]
+    mock_db.persist_orders.side_effect = [Exception("transient"), set()]
 
     await consumer._flush_batch()
 
-    assert mock_db.persist_order.call_count == 2
+    assert mock_db.persist_orders.call_count == 2
     assert len(consumer.batch) == 0
 
 
@@ -298,7 +314,7 @@ async def test_flush_batch_does_not_commit_offsets_on_db_error(consumer, mock_db
     consumer.consumer = cast(AIOKafkaConsumer, fake_consumer)
     consumer.batch = [create_market_data()]
     consumer.pending_offsets = {TopicPartition("market-data", 0): 43}
-    mock_db.persist_order.side_effect = Exception("DB error")
+    mock_db.persist_orders.side_effect = Exception("DB error")
 
     with pytest.raises(Exception, match="DB error"):
         await consumer._flush_batch()
@@ -382,7 +398,7 @@ async def test_start_flushes_partial_batch_after_timeout(
 
     fake_consumer = FakeKafkaConsumer.last_instance
     assert fake_consumer is not None
-    assert mock_db.persist_order.call_count == 1
+    assert mock_db.persist_orders.call_count == 1
     assert fake_consumer.commits == [{topic_partition: 1}]
     assert consumer.batch == []
 
@@ -409,7 +425,7 @@ async def test_start_commits_empty_messages_without_persisting(
     fake_consumer = FakeKafkaConsumer.last_instance
     assert fake_consumer is not None
     assert fake_consumer.commits == [{topic_partition: 6}]
-    mock_db.persist_order.assert_not_called()
+    mock_db.persist_orders.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -437,7 +453,7 @@ async def test_start_commits_malformed_messages_without_persisting(
     assert fake_consumer is not None
     assert fake_consumer.commits == [{topic_partition: 9}]
     assert "Skipping malformed market data Kafka message" in caplog.text
-    mock_db.persist_order.assert_not_called()
+    mock_db.persist_orders.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -478,7 +494,7 @@ async def test_start_defers_skipped_offset_until_buffered_record_is_persisted(
 
     fake_consumer = FakeKafkaConsumer.last_instance
     assert fake_consumer is not None
-    mock_db.persist_order.assert_awaited_once()
+    mock_db.persist_orders.assert_awaited_once()
     assert fake_consumer.commits == [{topic_partition: 7}]
 
 
@@ -496,7 +512,7 @@ async def test_start_retains_skipped_offset_when_earlier_persistence_fails(
     )
     topic_partition = TopicPartition("market-data", 0)
     valid_payload = orjson.dumps(create_market_data())
-    mock_db.persist_order.side_effect = RuntimeError("database unavailable")
+    mock_db.persist_orders.side_effect = RuntimeError("database unavailable")
     use_fake_kafka(
         monkeypatch,
         [
@@ -578,7 +594,7 @@ async def test_start_does_not_double_flush_on_mid_loop_failure(
     )
     topic_partition = TopicPartition("market-data", 0)
     valid_payload = orjson.dumps(create_market_data())
-    mock_db.persist_order.side_effect = RuntimeError("overflow")
+    mock_db.persist_orders.side_effect = RuntimeError("overflow")
     use_fake_kafka(
         monkeypatch,
         [{topic_partition: [make_record(valid_payload, offset=10)]}],
@@ -590,7 +606,7 @@ async def test_start_does_not_double_flush_on_mid_loop_failure(
     fake_consumer = FakeKafkaConsumer.last_instance
     assert fake_consumer is not None
     # Only the mid-loop flush ran (2 attempts), not a second flush in finally.
-    assert mock_db.persist_order.await_count == 2
+    assert mock_db.persist_orders.await_count == 2
     assert fake_consumer.commits == []
     assert fake_consumer.stopped is True
     assert consumer.consumer is None
@@ -654,9 +670,10 @@ async def test_flush_batch_persists_order_updates_and_passes_known_ids(
 
     await consumer._flush_batch()
 
-    assert mock_db.persist_order.await_count == 2
-    mock_db.persist_trades.assert_awaited_once()
-    passed_known = mock_db.persist_trades.await_args.kwargs["known_order_ids"]
+    mock_db.persist_orders.assert_awaited_once()
+    assert len(mock_db.persist_orders.await_args.args[0]) == 2
+    mock_db.persist_trades_batch.assert_awaited_once()
+    passed_known = mock_db.persist_trades_batch.await_args.kwargs["known_order_ids"]
     assert {str(oid) for oid in passed_known} == {buyer_id, seller_id}
 
 
@@ -731,9 +748,10 @@ async def test_flush_batch_shares_known_order_ids_across_chunked_events(
 
     await consumer._flush_batch()
 
-    assert mock_db.persist_order.await_count == 2
-    mock_db.persist_trades.assert_awaited_once()
-    passed_known = mock_db.persist_trades.await_args.kwargs["known_order_ids"]
+    mock_db.persist_orders.assert_awaited_once()
+    assert len(mock_db.persist_orders.await_args.args[0]) == 2
+    mock_db.persist_trades_batch.assert_awaited_once()
+    passed_known = mock_db.persist_trades_batch.await_args.kwargs["known_order_ids"]
     assert {str(oid) for oid in passed_known} == {buyer_id, seller_id}
 
 
@@ -814,7 +832,8 @@ async def test_semantic_invalid_market_data_skipped_without_blocking_neighbours(
 
     fake_consumer = FakeKafkaConsumer.last_instance
     assert fake_consumer is not None
-    assert mock_db.persist_order.await_count == 2
+    mock_db.persist_orders.assert_awaited_once()
+    assert len(mock_db.persist_orders.await_args.args[0]) == 2
     assert fake_consumer.commits == [{tp: 13}]
 
 
@@ -841,7 +860,7 @@ async def test_semantic_invalid_after_buffered_valid_stays_uncommitted_on_db_err
             "asks": [],
         }
     )
-    mock_db.persist_order.side_effect = RuntimeError("transient db disconnect")
+    mock_db.persist_orders.side_effect = RuntimeError("transient db disconnect")
 
     use_fake_kafka(
         monkeypatch,
@@ -863,3 +882,496 @@ async def test_semantic_invalid_after_buffered_valid_stays_uncommitted_on_db_err
     assert fake_consumer is not None
     assert fake_consumer.commits == []
     assert fake_consumer.stopped is True
+
+
+def test_coalesce_order_updates_preserves_monotonic_transitions():
+    """Coalesce repeated order_ids monotonically without regressing terminal state."""
+    stock_id = str(uuid4())
+    user_id = str(uuid4())
+    order_a = str(uuid4())
+    order_b = str(uuid4())
+    t0 = "2026-07-26T12:00:00+00:00"
+    t1 = "2026-07-26T12:00:01+00:00"
+    t2 = "2026-07-26T12:00:02+00:00"
+
+    base_a = {
+        "id": order_a,
+        "user_id": user_id,
+        "stock_id": stock_id,
+        "type": "LIMIT",
+        "side": "SELL",
+        "price": "100.00",
+        "quantity": "10",
+        "total_fee": "0",
+        "time_in_force": "GTC",
+        "client_order_id": "cid-a",
+        "created_at": t0,
+    }
+    base_b = {
+        **base_a,
+        "id": order_b,
+        "client_order_id": "cid-b",
+    }
+
+    coalesced = coalesce_order_updates(
+        [
+            {**base_a, "status": "PENDING", "filled_quantity": "0", "updated_at": t0},
+            {
+                **base_a,
+                "status": "PARTIALLY_FILLED",
+                "filled_quantity": "4",
+                "updated_at": t1,
+            },
+            {**base_a, "status": "FILLED", "filled_quantity": "10", "updated_at": t2},
+            # Redelivered stale PENDING must not regress FILLED or filled_quantity.
+            {**base_a, "status": "PENDING", "filled_quantity": "0", "updated_at": t0},
+            # CANCELLED followed by FILLED must keep FILLED.
+            {**base_b, "status": "CANCELLED", "filled_quantity": "2", "updated_at": t1},
+            {**base_b, "status": "FILLED", "filled_quantity": "10", "updated_at": t2},
+            {**base_b, "status": "CANCELLED", "filled_quantity": "2", "updated_at": t1},
+        ]
+    )
+
+    assert len(coalesced) == 2
+    by_id = {row["order_id"]: row for row in coalesced}
+    row_a = by_id[UUID(order_a)]
+    assert row_a["status"] == "FILLED"
+    assert row_a["filled_quantity"] == Decimal(10)
+    assert row_a["updated_at"] == datetime.fromisoformat(t2)
+
+    row_b = by_id[UUID(order_b)]
+    assert row_b["status"] == "FILLED"
+    assert row_b["filled_quantity"] == Decimal(10)
+    assert row_b["updated_at"] == datetime.fromisoformat(t2)
+
+
+@pytest.mark.asyncio
+async def test_persist_batch_executemany_coalescing_fk_order_and_idempotency_sqlite(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Execute batched executemany order upserts strictly before trade inserts."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+
+    @sa_event.listens_for(engine.sync_engine, "connect")
+    def _enable_sqlite_fks(dbapi_connection: Any, connection_record: Any) -> None:
+        del connection_record
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False
+    )
+    monkeypatch.setattr(db_consumer_module, "AsyncSessionLocal", session_factory)
+
+    stock_id = uuid4()
+    user_id = uuid4()
+    sell_id = uuid4()
+    buy_1_id = uuid4()
+    buy_2_id = uuid4()
+    trade_1_id = uuid4()
+    trade_2_id = uuid4()
+    t0 = "2026-07-26T12:00:00+00:00"
+    t1 = "2026-07-26T12:00:01+00:00"
+    t2 = "2026-07-26T12:00:02+00:00"
+
+    now_dt = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    async with session_factory() as session, session.begin():
+        await session.execute(
+            text("""
+                INSERT INTO stock (
+                    id, ticker, company_name, min_order_size,
+                    max_order_size, price_precision, created_at, updated_at
+                ) VALUES (
+                    :id, :ticker, :company_name, :min_order_size,
+                    :max_order_size, :price_precision, :created_at, :updated_at
+                )
+            """),
+            {
+                "id": stock_id.hex,
+                "ticker": "AAPL",
+                "company_name": "Apple Inc.",
+                "min_order_size": 1,
+                "max_order_size": 1000,
+                "price_precision": 2,
+                "created_at": now_dt,
+                "updated_at": now_dt,
+            },
+        )
+
+    # Batch mixes multiple updates to sell_id across events plus a chunked
+    # trade-only event whose orders appeared in an earlier event.
+    ev_rest = {
+        "schema_version": 1,
+        "stock_id": str(stock_id),
+        "ticker": "AAPL",
+        "timestamp": t0,
+        "order_updates": [
+            {
+                "id": str(sell_id),
+                "user_id": str(user_id),
+                "stock_id": str(stock_id),
+                "type": "LIMIT",
+                "side": "SELL",
+                "status": "PENDING",
+                "price": "100.00",
+                "quantity": "10",
+                "filled_quantity": "0",
+                "total_fee": "0",
+                "time_in_force": "GTC",
+                "client_order_id": "s-1",
+                "created_at": t0,
+                "updated_at": t0,
+            }
+        ],
+        "trades": [],
+    }
+    ev_partial = {
+        "schema_version": 1,
+        "stock_id": str(stock_id),
+        "ticker": "AAPL",
+        "timestamp": t1,
+        "order_updates": [
+            {
+                "id": str(sell_id),
+                "user_id": str(user_id),
+                "stock_id": str(stock_id),
+                "type": "LIMIT",
+                "side": "SELL",
+                "status": "PARTIALLY_FILLED",
+                "price": "100.00",
+                "quantity": "10",
+                "filled_quantity": "4",
+                "total_fee": "0",
+                "time_in_force": "GTC",
+                "client_order_id": "s-1",
+                "created_at": t0,
+                "updated_at": t1,
+            },
+            {
+                "id": str(buy_1_id),
+                "user_id": str(user_id),
+                "stock_id": str(stock_id),
+                "type": "LIMIT",
+                "side": "BUY",
+                "status": "FILLED",
+                "price": "100.00",
+                "quantity": "4",
+                "filled_quantity": "4",
+                "total_fee": "0",
+                "time_in_force": "GTC",
+                "client_order_id": "b-1",
+                "created_at": t1,
+                "updated_at": t1,
+            },
+        ],
+        "trades": [
+            {
+                "id": str(trade_1_id),
+                "price": "100.00",
+                "quantity": "4",
+                "buyer_order_id": str(buy_1_id),
+                "seller_order_id": str(sell_id),
+                "timestamp": t1,
+            }
+        ],
+    }
+    ev_fill_orders_chunk = {
+        "schema_version": 1,
+        "stock_id": str(stock_id),
+        "ticker": "AAPL",
+        "timestamp": t2,
+        "order_updates": [
+            {
+                "id": str(sell_id),
+                "user_id": str(user_id),
+                "stock_id": str(stock_id),
+                "type": "LIMIT",
+                "side": "SELL",
+                "status": "FILLED",
+                "price": "100.00",
+                "quantity": "10",
+                "filled_quantity": "10",
+                "total_fee": "0",
+                "time_in_force": "GTC",
+                "client_order_id": "s-1",
+                "created_at": t0,
+                "updated_at": t2,
+            },
+            {
+                "id": str(buy_2_id),
+                "user_id": str(user_id),
+                "stock_id": str(stock_id),
+                "type": "MARKET",
+                "side": "BUY",
+                "status": "FILLED",
+                "price": None,
+                "quantity": "6",
+                "filled_quantity": "6",
+                "total_fee": "0",
+                "time_in_force": None,
+                "client_order_id": None,
+                "created_at": t2,
+                "updated_at": t2,
+            },
+        ],
+        "trades": [],
+    }
+    ev_fill_trades_chunk = {
+        "schema_version": 1,
+        "stock_id": str(stock_id),
+        "ticker": "AAPL",
+        "timestamp": t2,
+        "order_updates": [],
+        "trades": [
+            {
+                "id": str(trade_2_id),
+                "price": "100.00",
+                "quantity": "6",
+                "buyer_order_id": str(buy_2_id),
+                "seller_order_id": str(sell_id),
+                "timestamp": t2,
+            }
+        ],
+    }
+
+    executed_sql: list[tuple[str, bool]] = []
+
+    @sa_event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _record_sql(
+        conn: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        del conn, cursor, parameters, context
+        executed_sql.append((statement.strip(), executemany))
+
+    consumer = MarketDataDBConsumer()
+    batch = [ev_rest, ev_partial, ev_fill_orders_chunk, ev_fill_trades_chunk]
+    await consumer._persist_batch(batch)
+
+    # Exactly two batched statements: orders executemany strictly before trades.
+    assert len(executed_sql) == 2
+    assert "INSERT INTO order_" in executed_sql[0][0]
+    assert executed_sql[0][1] is True
+    assert "INSERT INTO trade" in executed_sql[1][0]
+    assert executed_sql[1][1] is True
+
+    # Redelivering earlier + full batch must remain idempotent and monotonic.
+    await consumer._persist_batch([ev_rest, ev_partial])
+
+    async with session_factory() as session:
+        order_rows = (
+            (
+                await session.execute(
+                    text("SELECT id, status, filled_quantity FROM order_")
+                )
+            )
+            .mappings()
+            .all()
+        )
+        trade_rows = (
+            (await session.execute(text("SELECT id, quantity FROM trade")))
+            .mappings()
+            .all()
+        )
+
+    orders_by_id = {UUID(row["id"]): row for row in order_rows}
+    assert set(orders_by_id) == {sell_id, buy_1_id, buy_2_id}
+    assert orders_by_id[sell_id]["status"] == "FILLED"
+    assert Decimal(str(orders_by_id[sell_id]["filled_quantity"])) == Decimal(10)
+    assert len(trade_rows) == 2
+    assert {UUID(row["id"]) for row in trade_rows} == {trade_1_id, trade_2_id}
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_persist_batch_legacy_trade_only_stubs_and_intra_batch_trade_dedup_sqlite(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Insert deduplicated fallback stubs before trades via executemany."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+
+    @sa_event.listens_for(engine.sync_engine, "connect")
+    def _enable_sqlite_fks(dbapi_connection: Any, connection_record: Any) -> None:
+        del connection_record
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+        session_factory = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+        monkeypatch.setattr(db_consumer_module, "AsyncSessionLocal", session_factory)
+
+        stock_id = uuid4()
+        shared_seller_id = uuid4()
+        buyer_1_id = uuid4()
+        buyer_2_id = uuid4()
+        trade_1_id = uuid4()
+        trade_2_id = uuid4()
+        t0 = "2026-07-26T12:00:00+00:00"
+        t1 = "2026-07-26T12:00:01+00:00"
+        now_dt = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+
+        async with session_factory() as session, session.begin():
+            await session.execute(
+                text("""
+                    INSERT INTO stock (
+                        id, ticker, company_name, min_order_size,
+                        max_order_size, price_precision, created_at, updated_at
+                    ) VALUES (
+                        :id, :ticker, :company_name, :min_order_size,
+                        :max_order_size, :price_precision, :created_at, :updated_at
+                    )
+                """),
+                {
+                    "id": stock_id.hex,
+                    "ticker": "AAPL",
+                    "company_name": "Apple Inc.",
+                    "min_order_size": 1,
+                    "max_order_size": 1000,
+                    "price_precision": 2,
+                    "created_at": now_dt,
+                    "updated_at": now_dt,
+                },
+            )
+
+        # Legacy trade-only events (no order_updates): two trades share
+        # shared_seller_id, and trade_1_id is duplicated within the same batch.
+        legacy_event_1 = {
+            "schema_version": 1,
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "timestamp": t0,
+            "order_updates": [],
+            "trades": [
+                {
+                    "id": str(trade_1_id),
+                    "price": "100.00",
+                    "quantity": "4",
+                    "buyer_order_id": str(buyer_1_id),
+                    "seller_order_id": str(shared_seller_id),
+                    "timestamp": t0,
+                },
+                {
+                    "id": str(trade_2_id),
+                    "price": "100.50",
+                    "quantity": "6",
+                    "buyer_order_id": str(buyer_2_id),
+                    "seller_order_id": str(shared_seller_id),
+                    "timestamp": t1,
+                },
+            ],
+        }
+        legacy_event_2 = {
+            "schema_version": 1,
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "timestamp": t1,
+            "order_updates": [],
+            "trades": [
+                {
+                    "id": str(trade_1_id),
+                    "price": "100.00",
+                    "quantity": "4",
+                    "buyer_order_id": str(buyer_1_id),
+                    "seller_order_id": str(shared_seller_id),
+                    "timestamp": t0,
+                },
+            ],
+        }
+
+        executed_sql: list[tuple[str, int, bool]] = []
+
+        @sa_event.listens_for(engine.sync_engine, "before_cursor_execute")
+        def _record_sql(
+            conn: Any,
+            cursor: Any,
+            statement: str,
+            parameters: Any,
+            context: Any,
+            executemany: bool,
+        ) -> None:
+            del conn, cursor, context
+            param_count = len(parameters) if executemany else 1
+            executed_sql.append((statement.strip(), param_count, executemany))
+
+        consumer = MarketDataDBConsumer()
+        batch = [legacy_event_1, legacy_event_2]
+        await consumer._persist_batch(batch)
+
+        # Fallback order stubs must execute via executemany strictly before
+        # trades, deduplicating both order_ids and trade_ids within the batch.
+        assert len(executed_sql) == 2
+        stub_stmt, stub_param_count, stub_executemany = executed_sql[0]
+        trade_stmt, trade_param_count, trade_executemany = executed_sql[1]
+        assert "INSERT INTO order_" in stub_stmt
+        assert "ON CONFLICT (id) DO NOTHING" in stub_stmt
+        assert stub_executemany is True
+        assert stub_param_count == 3
+        assert "INSERT INTO trade" in trade_stmt
+        assert "ON CONFLICT (id) DO NOTHING" in trade_stmt
+        assert trade_executemany is True
+        assert trade_param_count == 2
+
+        # Redelivering the same legacy batch must remain idempotent.
+        await consumer._persist_batch(batch)
+
+        async with session_factory() as session:
+            order_rows = (
+                (
+                    await session.execute(
+                        text("SELECT id, side, status, filled_quantity FROM order_")
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            trade_rows = (
+                (await session.execute(text("SELECT id, quantity FROM trade")))
+                .mappings()
+                .all()
+            )
+
+        orders_by_id = {UUID(row["id"]): row for row in order_rows}
+        assert set(orders_by_id) == {buyer_1_id, buyer_2_id, shared_seller_id}
+        assert orders_by_id[buyer_1_id]["side"] == "BUY"
+        assert orders_by_id[buyer_2_id]["side"] == "BUY"
+        assert orders_by_id[shared_seller_id]["side"] == "SELL"
+        for row in orders_by_id.values():
+            assert row["status"] == "PENDING"
+            assert Decimal(str(row["filled_quantity"])) == Decimal(0)
+
+        trades_by_id = {UUID(row["id"]): row for row in trade_rows}
+        assert set(trades_by_id) == {trade_1_id, trade_2_id}
+        assert Decimal(str(trades_by_id[trade_1_id]["quantity"])) == Decimal(4)
+        assert Decimal(str(trades_by_id[trade_2_id]["quantity"])) == Decimal(6)
+    finally:
+        await engine.dispose()
+
+
+def test_schema_sql_includes_trades_stock_time_index():
+    """Ensure schema.sql defines the composite (stock_id, trade_time DESC) index."""
+    schema_path = (
+        Path(__file__).parents[2]
+        / "src"
+        / "order_book_simulator"
+        / "database"
+        / "schema.sql"
+    )
+    ddl = schema_path.read_text(encoding="utf-8")
+    assert (
+        "CREATE INDEX IF NOT EXISTS idx_trades_stock_time "
+        "ON trade(stock_id, trade_time DESC);"
+    ) in ddl

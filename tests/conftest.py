@@ -291,7 +291,10 @@ def mock_redis():
             return value if not isinstance(value, list) else None
 
         async def mget(self, keys: list[str]) -> list[RedisScalar | None]:
-            return [await self.get(key) for key in keys]
+            return [
+                value if not isinstance((value := mock_data.get(key)), list) else None
+                for key in keys
+            ]
 
         async def delete(self, *keys: str) -> int:
             deleted = 0
@@ -337,6 +340,14 @@ def mock_redis():
                     self._ops.append(("lrange", (key, start, end)))
                     return self
 
+                def llen(self, key: str):
+                    self._ops.append(("llen", (key,)))
+                    return self
+
+                def lindex(self, key: str, index: int):
+                    self._ops.append(("lindex", (key, index)))
+                    return self
+
                 def get(self, key: str):
                     self._ops.append(("get", (key,)))
                     return self
@@ -378,6 +389,19 @@ def mock_redis():
             if end == -1:
                 return data[start:]
             return data[start : end + 1]
+
+        async def llen(self, key: str) -> int:
+            data = mock_data.get(key, [])
+            return len(data) if isinstance(data, list) else 0
+
+        async def lindex(self, key: str, index: int) -> RedisScalar | None:
+            data = mock_data.get(key, [])
+            if not isinstance(data, list) or not data:
+                return None
+            try:
+                return data[index]
+            except IndexError:
+                return None
 
         async def rpush(self, key: str, *values: RedisScalar) -> int:
             data = cast(list[RedisScalar], mock_data.setdefault(key, []))
@@ -434,8 +458,10 @@ def mock_redis():
     # The concrete redis-py type is not structural, but this test double
     # implements the subset exercised by the cache tests.
     order_book_cache.redis = MockRedis()  # pyrefly: ignore[bad-argument-type]
+    app_state.invalidate_stock_cache()
     yield
     mock_data.clear()
+    app_state.invalidate_stock_cache()
 
 
 @pytest.fixture
@@ -473,5 +499,5 @@ def create_price_level(price: Decimal, quantity: Decimal) -> PriceLevel:
         price=price,
         entry_time=0,
     )
-    level.orders[dummy_order.id] = dummy_order
+    level.add_order(dummy_order)
     return level

@@ -23,6 +23,11 @@ STREAM_INTERRUPTED_CLOSE_CODE = 1011
 STREAM_INTERRUPTED_CLOSE_REASON = "Market data stream interrupted; reconnect to resync"
 
 
+def _serialise_ws_payload(message: dict[str, Any]) -> str:
+    """Serialise a WebSocket message dict once into a UTF-8 JSON string."""
+    return orjson.dumps(message, default=str).decode("utf-8")
+
+
 class ClientConnection:
     """
     Wraps a WebSocket with a bounded send queue, optional bootstrap buffer,
@@ -40,14 +45,12 @@ class ClientConnection:
         on_disconnect: Callable[[WebSocket], None] | None = None,
     ) -> None:
         self.websocket: WebSocket = websocket
-        self.queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
-            maxsize=max_queue_size
-        )
+        self.queue: asyncio.Queue[str] = asyncio.Queue(maxsize=max_queue_size)
         self._bootstrapping: bool = bootstrap
         self._max_bootstrap_buffer: int = (
             max_queue_size if max_bootstrap_buffer is None else max_bootstrap_buffer
         )
-        self._bootstrap_buffer: list[dict[str, Any]] = []
+        self._bootstrap_buffer: list[tuple[dict[str, Any] | str, str | None]] = []
         self._overflowed: bool = False
         self._closed: bool = False
         self._on_disconnect: Callable[[WebSocket], None] | None = on_disconnect
@@ -61,15 +64,15 @@ class ClientConnection:
 
     async def _send_loop(self) -> None:
         """
-        Pulls messages from the queue and sends them to the client.
+        Pulls pre-serialised JSON frames from the queue and sends them.
 
         Exits on send failure, indicating a dead connection, and notifies the
         manager so the dead client does not stay registered.
         """
         while True:
-            message: dict[str, Any] = await self.queue.get()
+            payload: str = await self.queue.get()
             try:
-                await self.websocket.send_json(message)
+                await self.websocket.send_text(payload)
             except RuntimeError, WebSocketDisconnect:
                 self.queue.task_done()
                 if self._on_disconnect is not None:
@@ -114,7 +117,12 @@ class ClientConnection:
             return
         self._close_task = loop.create_task(self._close_slow_consumer())
 
-    def enqueue(self, message: dict[str, Any]) -> bool:
+    def enqueue(
+        self,
+        message: dict[str, Any] | str,
+        *,
+        serialised: str | None = None,
+    ) -> bool:
         """
         Non-blocking enqueue.
 
@@ -123,7 +131,9 @@ class ClientConnection:
         reconnect and resynchronise rather than silently losing deltas.
 
         Args:
-            message: The JSON-serialisable message to enqueue.
+            message: The JSON-serialisable dict or pre-serialised JSON text.
+            serialised: Optional pre-serialised JSON text for ``message`` to
+                avoid re-encoding per subscriber.
 
         Returns:
             True if the message was enqueued or buffered, False on overflow.
@@ -134,11 +144,18 @@ class ClientConnection:
             if len(self._bootstrap_buffer) >= self._max_bootstrap_buffer:
                 self._handle_overflow()
                 return False
-            self._bootstrap_buffer.append(message)
+            self._bootstrap_buffer.append((message, serialised))
             return True
 
+        payload = (
+            message
+            if isinstance(message, str)
+            else (
+                serialised if serialised is not None else _serialise_ws_payload(message)
+            )
+        )
         try:
-            self.queue.put_nowait(message)
+            self.queue.put_nowait(payload)
         except asyncio.QueueFull:
             self._handle_overflow()
             return False
@@ -163,21 +180,32 @@ class ClientConnection:
         self._bootstrap_buffer = []
         self._bootstrapping = False
 
-        for message in buffered:
+        for message, pre_serialised in buffered:
+            if isinstance(message, str):
+                if not self.enqueue(message):
+                    return False
+                continue
             if message.get("type") == "deltas" and isinstance(
                 message.get("data"), list
             ):
+                original_deltas = message["data"]
                 newer = [
                     delta
-                    for delta in message["data"]
+                    for delta in original_deltas
                     if not isinstance(delta, dict)
                     or delta.get("sequence_number", baseline_sequence + 1)
                     > baseline_sequence
                 ]
                 if not newer:
                     continue
-                message = {**message, "data": newer}
-            if not self.enqueue(message):
+                if len(newer) == len(original_deltas) and pre_serialised is not None:
+                    if not self.enqueue(pre_serialised):
+                        return False
+                    continue
+                if not self.enqueue({**message, "data": newer}):
+                    return False
+                continue
+            if not self.enqueue(message, serialised=pre_serialised):
                 return False
         return True
 
@@ -306,11 +334,13 @@ class WebSocketConnectionManager:
 
     def broadcast(self, message: dict[str, Any], ticker: str) -> None:
         """
-        Enqueue a message to all clients subscribed to a ticker.
+        Enqueue a pre-serialised message to all clients subscribed to a ticker.
 
-        Uses non-blocking put_nowait so broadcast time is independent
-        of individual client send speeds. Slow consumers whose queues fill
-        are disconnected so they reconnect and resynchronise.
+        Serialises ``message`` once with ``orjson`` and shares the resulting
+        JSON string across all live subscribers. Uses non-blocking
+        ``put_nowait`` so broadcast time is independent of individual client
+        send speeds. Slow consumers whose queues fill are disconnected so they
+        reconnect and resynchronise.
 
         Args:
             message: The JSON-serialisable message to send.
@@ -319,8 +349,9 @@ class WebSocketConnectionManager:
         ticker_connections = self.connections_per_ticker.get(ticker)
         if not ticker_connections:
             return
+        serialised = _serialise_ws_payload(message)
         for client_connection in list(ticker_connections.values()):
-            client_connection.enqueue(message)
+            client_connection.enqueue(message, serialised=serialised)
 
     @staticmethod
     async def _close_client_background(

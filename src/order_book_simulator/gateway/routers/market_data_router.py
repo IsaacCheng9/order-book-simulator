@@ -70,8 +70,15 @@ async def get_active_stocks(
     Returns:
         A dictionary containing the stock_id -> ticker mapping and sorted tickers list.
     """
-    order_books = await order_book_cache.get_all_order_books()
-    stock_ids = [UUID(id_) for id_ in order_books]
+    active_stock_ids = await order_book_cache.get_active_stock_ids()
+    if not active_stock_ids:
+        return {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "tickers": [],
+            "stock_id_to_ticker": {},
+        }
+
+    stock_ids = [UUID(id_) for id_ in active_stock_ids]
 
     # Get proper stock_id -> ticker mapping from database
     stock_id_to_ticker = await get_stock_id_ticker_mapping(stock_ids, db)
@@ -145,7 +152,7 @@ async def get_stock_trades(
     Returns:
         A dictionary containing trades data for the stock.
     """
-    stock = await get_stock_by_ticker(ticker, db)
+    stock = await app_state.get_or_load_stock(ticker, db, loader=get_stock_by_ticker)
     if not stock:
         raise HTTPException(
             status_code=404, detail=f"Couldn't find stock with ticker {ticker}"
@@ -178,7 +185,7 @@ async def get_stock_trade_analytics(
     Returns:
         A dictionary containing trade analytics.
     """
-    stock = await get_stock_by_ticker(ticker, db)
+    stock = await app_state.get_or_load_stock(ticker, db, loader=get_stock_by_ticker)
     if not stock:
         raise HTTPException(
             status_code=404, detail=f"Couldn't find stock with ticker {ticker}"
@@ -221,7 +228,7 @@ async def get_market_data(
     Returns:
         A dictionary containing the market data for the given stock.
     """
-    stock = await get_stock_by_ticker(ticker, db)
+    stock = await app_state.get_or_load_stock(ticker, db, loader=get_stock_by_ticker)
     if not stock:
         raise HTTPException(
             status_code=404, detail=f"Couldn't find stock with ticker {ticker}"

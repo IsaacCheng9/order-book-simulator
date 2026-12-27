@@ -73,10 +73,11 @@ def create_mock_websockets(
     for _ in range(count):
         ws = AsyncMock()
 
-        async def _send_json(_msg: Any) -> None:
+        async def _send(_msg: Any) -> None:
             delivered[0] += 1
 
-        ws.send_json = AsyncMock(side_effect=_send_json)
+        ws.send_text = AsyncMock(side_effect=_send)
+        ws.send_json = AsyncMock(side_effect=_send)
         mocks.append(ws)
     return mocks, delivered
 
@@ -197,7 +198,7 @@ async def benchmark_push_latency(
     num_operations: int = 200,
 ) -> None:
     """Measure per-operation order book -> async sender delivery latency."""
-    print("\nIn-Process Push Latency (Order Book -> Mock send_json Complete)")
+    print("\nIn-Process Push Latency (Order Book -> Mock send_text Complete)")
     print("-" * 82)
     print(
         f"{'Subscribers':>12} {'Operations':>12} "

@@ -6,17 +6,22 @@ providing realistic production performance metrics. Unlike the unit benchmark
 which uses mocks, this shows the true impact of async Redis and other
 optimisations.
 
+Each stock's orders are processed strictly sequentially (matching the
+single-writer-per-stock invariant of OrderConsumer) to avoid concurrent
+same-stock races; multi-stock runs isolate independent stocks across workers.
+
 Requires Docker Compose services to be running - run the following commands:
 
 docker compose up -d redis kafka
 sleep 5
-python benchmarks/integration/integration_benchmark.py
+uv run python benchmarks/integration/integration_benchmark.py
 docker compose down -v
 """
 
 import asyncio
 import os
 import time
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -29,22 +34,33 @@ from order_book_simulator.common.models import OrderSide, OrderType
 from order_book_simulator.market_data.analytics import MarketDataAnalytics
 from order_book_simulator.matching.matching_engine import MatchingEngine
 
-KAFKA_BOOTSTRAP_SERVERS = os.getenv(
-    "KAFKA_BOOTSTRAP_SERVERS",
-    "localhost:29092",
-)
+DEFAULT_KAFKA_BOOTSTRAP_SERVERS = "localhost:29092"
+DEFAULT_REDIS_URL = "redis://localhost:6379/1"
+
+
+def get_kafka_bootstrap_servers() -> str:
+    """Resolve Kafka bootstrap servers from the environment."""
+    return os.getenv("KAFKA_BOOTSTRAP_SERVERS", DEFAULT_KAFKA_BOOTSTRAP_SERVERS)
+
+
+def get_redis_url() -> str:
+    """Resolve the Redis URL from the environment."""
+    return os.getenv("REDIS_URL", DEFAULT_REDIS_URL)
 
 
 def create_order(
-    stock_id: UUID, price: Decimal, side: OrderSide = OrderSide.BUY
+    stock_id: UUID,
+    price: Decimal,
+    side: OrderSide = OrderSide.BUY,
+    ticker: str = "TEST",
 ) -> dict[str, Any]:
-    """
-    Creates a test order with the specified price and side.
+    """Create a test order with the specified price, side, and stock.
 
     Args:
         stock_id: The stock ID for the order.
         price: The price of the order.
         side: The side of the order.
+        ticker: The stock ticker symbol.
 
     Returns:
         A dictionary representing the test order.
@@ -52,37 +68,39 @@ def create_order(
     return {
         "id": str(uuid4()),
         "stock_id": str(stock_id),
-        "ticker": "TEST",
+        "ticker": ticker,
         "price": price,
         "quantity": Decimal(100),
         "side": side,
         "order_type": OrderType.LIMIT,
+        "created_at": datetime.now(UTC),
     }
 
 
 async def create_engine() -> tuple[MatchingEngine, AIOKafkaProducer, Redis]:
-    """
-    Creates a MatchingEngine with real Redis and Kafka.
+    """Create a MatchingEngine wired to real async Redis and Kafka clients.
+
+    Aligns Kafka producer durability and framing settings with OrderProducer
+    (no gzip compression, ``acks='all'``, idempotent delivery) and honours
+    ``REDIS_URL`` and ``KAFKA_BOOTSTRAP_SERVERS``.
 
     Returns:
         A tuple of the matching engine and its external clients.
     """
-    # Use real async Redis.
-    redis_client = Redis.from_url("redis://localhost:6379/1")
-    # Override the global cache to use localhost instead of redis:6379.
+    redis_client = Redis.from_url(get_redis_url())
     order_book_cache.redis = redis_client
 
-    # Use real Kafka producer.
     producer = AIOKafkaProducer(
-        bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
-        compression_type="gzip",
+        bootstrap_servers=get_kafka_bootstrap_servers(),
+        linger_ms=0,
+        max_batch_size=8192,
+        compression_type=None,
+        acks="all",
+        enable_idempotence=True,
     )
     try:
         await producer.start()
-
-        # Use real analytics with async Redis.
         analytics = MarketDataAnalytics(redis_client)
-
         engine = MatchingEngine(producer, analytics)
         return engine, producer, redis_client
     except Exception:
@@ -98,122 +116,151 @@ async def close_clients(producer: AIOKafkaProducer, redis_client: Redis) -> None
         await redis_client.aclose()
 
 
-async def benchmark_insertion(num_orders: int = 1_000, batch_size: int = 50) -> float:
-    """
-    Benchmarks the insertion of buy orders into the matching engine with
-    varying prices (no matching occurs).
+async def _run_stock_stream(
+    engine: MatchingEngine, orders: list[dict[str, Any]]
+) -> None:
+    """Process one stock's order stream strictly sequentially."""
+    for order in orders:
+        await engine.process_order(order)
+
+
+async def _run_isolated_stock_streams(
+    engine: MatchingEngine,
+    streams: list[list[dict[str, Any]]],
+) -> None:
+    """Run independent per-stock streams sequentially per stock."""
+    if len(streams) == 1:
+        await _run_stock_stream(engine, streams[0])
+        return
+    await asyncio.gather(*(_run_stock_stream(engine, orders) for orders in streams))
+
+
+async def benchmark_insertion(num_orders: int = 1_000, num_stocks: int = 1) -> float:
+    """Benchmark non-crossing limit order insertion with per-stock isolation.
 
     Args:
-        num_orders: The number of orders to insert.
-        batch_size: The number of orders to insert in each batch.
+        num_orders: Total number of orders to insert across all stocks.
+        num_stocks: Number of isolated stocks to partition orders across.
 
     Returns:
         The number of orders processed per second.
     """
-    engine, producer, redis_client = await create_engine()
-    stock_id = uuid4()
+    if num_stocks < 1:
+        raise ValueError("num_stocks must be at least 1")
 
-    orders = [
-        create_order(stock_id, Decimal(100 + i % 100), OrderSide.BUY)
-        for i in range(num_orders)
-    ]
+    engine, producer, redis_client = await create_engine()
+    stocks = [(uuid4(), f"TEST{idx}") for idx in range(num_stocks)]
+    streams: list[list[dict[str, Any]]] = [[] for _ in range(num_stocks)]
+    for i in range(num_orders):
+        bucket = i % num_stocks
+        stock_id, ticker = stocks[bucket]
+        streams[bucket].append(
+            create_order(stock_id, Decimal(100 + i % 100), OrderSide.BUY, ticker=ticker)
+        )
 
     try:
         start = time.perf_counter()
-        for index in range(0, len(orders), batch_size):
-            batch = orders[index : index + batch_size]
-            await asyncio.gather(*[engine.process_order(order) for order in batch])
+        await _run_isolated_stock_streams(engine, streams)
         elapsed = time.perf_counter() - start
     finally:
         await close_clients(producer, redis_client)
 
     orders_per_second = num_orders / elapsed
     print(
-        f"Inserted {num_orders:,} orders in {elapsed:.3f} seconds "
-        f"({orders_per_second:,.2f} orders/second) "
-        f"with batch size {batch_size}"
+        f"Inserted {num_orders:,} orders across {num_stocks} stock(s) in "
+        f"{elapsed:.3f} seconds ({orders_per_second:,.2f} orders/second)"
     )
     return orders_per_second
 
 
-async def benchmark_matching(num_orders: int = 1_000, batch_size: int = 50) -> float:
-    """
-    Benchmarks the matching logic by inserting alternating buy and sell
-    orders at the same price.
+async def benchmark_matching(num_orders: int = 1_000, num_stocks: int = 1) -> float:
+    """Benchmark alternating buy/sell matching with per-stock isolation.
 
     Args:
-        num_orders: The number of orders to insert.
-        batch_size: The number of orders to process concurrently.
+        num_orders: Total number of orders to process across all stocks.
+        num_stocks: Number of isolated stocks to partition orders across.
 
     Returns:
         The number of orders processed per second.
     """
-    engine, producer, redis_client = await create_engine()
-    stock_id = uuid4()
-    price = Decimal(100)
+    if num_stocks < 1:
+        raise ValueError("num_stocks must be at least 1")
 
-    orders = [
-        create_order(stock_id, price, OrderSide.BUY if i % 2 == 0 else OrderSide.SELL)
-        for i in range(num_orders)
-    ]
+    engine, producer, redis_client = await create_engine()
+    price = Decimal(100)
+    stocks = [(uuid4(), f"TEST{idx}") for idx in range(num_stocks)]
+    streams: list[list[dict[str, Any]]] = [[] for _ in range(num_stocks)]
+    for i in range(num_orders):
+        bucket = i % num_stocks
+        stock_id, ticker = stocks[bucket]
+        per_stock_idx = len(streams[bucket])
+        side = OrderSide.BUY if per_stock_idx % 2 == 0 else OrderSide.SELL
+        streams[bucket].append(create_order(stock_id, price, side, ticker=ticker))
 
     try:
         start = time.perf_counter()
-        for index in range(0, len(orders), batch_size):
-            batch = orders[index : index + batch_size]
-            await asyncio.gather(*[engine.process_order(order) for order in batch])
+        await _run_isolated_stock_streams(engine, streams)
         elapsed = time.perf_counter() - start
     finally:
         await close_clients(producer, redis_client)
 
     orders_per_second = num_orders / elapsed
     print(
-        f"Matched {num_orders:,} orders in {elapsed:.3f} seconds "
-        f"({orders_per_second:,.2f} orders/second) "
-        f"with batch size {batch_size}"
+        f"Matched {num_orders:,} orders across {num_stocks} stock(s) in "
+        f"{elapsed:.3f} seconds ({orders_per_second:,.2f} orders/second)"
     )
     return orders_per_second
 
 
 async def benchmark_deep_book(
-    num_levels: int = 100, orders_per_level: int = 10, batch_size: int = 50
+    num_levels: int = 100,
+    orders_per_level: int = 10,
+    num_stocks: int = 1,
 ) -> float:
-    """
-    Benchmarks the insertion of buy orders into a deep order book (many price
-    levels).
+    """Benchmark deep-book order insertion with per-stock sequential isolation.
 
     Args:
-        num_levels: The number of price levels to insert.
-        orders_per_level: The number of orders to insert per price level.
-        batch_size: The number of orders to process concurrently.
+        num_levels: Number of price levels per stock.
+        orders_per_level: Number of orders per price level.
+        num_stocks: Number of isolated stocks to run in parallel.
 
     Returns:
         The number of orders processed per second.
     """
-    engine, producer, redis_client = await create_engine()
-    stock_id = uuid4()
-    total_orders = num_levels * orders_per_level
+    if num_stocks < 1:
+        raise ValueError("num_stocks must be at least 1")
 
-    orders = [
-        create_order(stock_id, Decimal(100 + i // orders_per_level), OrderSide.BUY)
-        for i in range(total_orders)
-    ]
+    engine, producer, redis_client = await create_engine()
+    orders_per_stock = num_levels * orders_per_level
+    total_orders = orders_per_stock * num_stocks
+    streams: list[list[dict[str, Any]]] = []
+    for stock_idx in range(num_stocks):
+        stock_id = uuid4()
+        ticker = f"DEEP{stock_idx}"
+        streams.append(
+            [
+                create_order(
+                    stock_id,
+                    Decimal(100 + i // orders_per_level),
+                    OrderSide.BUY,
+                    ticker=ticker,
+                )
+                for i in range(orders_per_stock)
+            ]
+        )
 
     try:
         start = time.perf_counter()
-        for index in range(0, len(orders), batch_size):
-            batch = orders[index : index + batch_size]
-            await asyncio.gather(*[engine.process_order(order) for order in batch])
+        await _run_isolated_stock_streams(engine, streams)
         elapsed = time.perf_counter() - start
     finally:
         await close_clients(producer, redis_client)
 
     orders_per_second = total_orders / elapsed
     print(
-        f"Inserted {total_orders:,} orders, with {num_levels:,} price levels "
-        f"and {orders_per_level:,} orders per level into a deep book "
-        f"in {elapsed:.3f} seconds ({orders_per_second:,.2f} orders/second) "
-        f"with batch size {batch_size}"
+        f"Inserted {total_orders:,} orders ({num_levels:,} levels x "
+        f"{orders_per_level:,} orders/level across {num_stocks} stock(s)) "
+        f"in {elapsed:.3f} seconds ({orders_per_second:,.2f} orders/second)"
     )
     return orders_per_second
 
@@ -224,14 +271,14 @@ async def main() -> None:
     print("Integration Benchmark (Real Async Redis + Kafka)")
     print("=" * 80)
     print()
-    print("Note: These results reflect actual I/O performance with async Redis")
-    print("and show the true impact of async optimisations.")
-    print("Batch size: 50 concurrent orders (optimal for this setup)")
+    print(f"Redis URL: {get_redis_url()}")
+    print(f"Kafka bootstrap servers: {get_kafka_bootstrap_servers()}")
+    print("Mode: sequential per stock (single-writer invariant, no same-stock races)")
     print()
 
-    await benchmark_insertion(5_000, batch_size=50)
-    await benchmark_matching(5_000, batch_size=50)
-    await benchmark_deep_book(100, 50, batch_size=50)  # 5,000 orders total
+    await benchmark_insertion(1_000, num_stocks=1)
+    await benchmark_matching(1_000, num_stocks=1)
+    await benchmark_deep_book(100, 10, num_stocks=1)
 
 
 if __name__ == "__main__":

@@ -9,8 +9,9 @@ import pytest
 
 from order_book_simulator.common.events import validate_numeric_20_8
 from order_book_simulator.common.models import OrderSide, OrderType
+from order_book_simulator.database.db_models import Stock as DbStock
 from order_book_simulator.gateway import validation as validation_module
-from order_book_simulator.gateway.app_state import app_state
+from order_book_simulator.gateway.app_state import CachedStock, app_state
 from order_book_simulator.gateway.routers import order_book_router as router_module
 
 
@@ -227,3 +228,92 @@ def test_get_order_book_skips_trade_lookup_when_snapshot_missing(
 
     assert response.status_code == 404
     get_trades_mock.assert_not_awaited()
+
+
+def test_create_order_releases_db_session_before_kafka_send_and_caches_stock(
+    test_client, db_session, monkeypatch
+):
+    """Release DB before producer.send_order and reuse cached stock across calls."""
+    events: list[str] = []
+    stock = SimpleNamespace(
+        id=uuid4(),
+        ticker="AAPL",
+        min_order_size=Decimal(1),
+        max_order_size=Decimal(1000),
+        price_precision=2,
+    )
+    db_lookups = 0
+
+    async def mock_get_stock(ticker, db):
+        nonlocal db_lookups
+        del db
+        db_lookups += 1
+        events.append(f"db_lookup:{ticker}")
+        return stock
+
+    async def spy_close() -> None:
+        events.append("db_close")
+
+    def fail_on_begin() -> None:
+        raise AssertionError("create_order must not open db.begin() across Kafka")
+
+    producer = AsyncMock()
+
+    async def spy_send_order(record) -> None:
+        del record
+        events.append("kafka_send")
+
+    producer.send_order = AsyncMock(side_effect=spy_send_order)
+    monkeypatch.setattr(app_state, "producer", producer)
+    monkeypatch.setattr(validation_module, "get_stock_by_ticker", mock_get_stock)
+    monkeypatch.setattr(db_session, "close", spy_close)
+    monkeypatch.setattr(db_session, "begin", fail_on_begin)
+
+    payload = {
+        "user_id": str(uuid4()),
+        "ticker": "AAPL",
+        "type": OrderType.LIMIT.value,
+        "side": OrderSide.BUY.value,
+        "price": "100.00",
+        "quantity": "10",
+    }
+
+    # First request: cache miss populates stock cache and closes DB before Kafka.
+    resp1 = test_client.post("/v1/order-book", json=payload)
+    assert resp1.status_code == 200
+    assert events == ["db_lookup:AAPL", "db_close", "kafka_send"]
+
+    # Second request: cache hit avoids PostgreSQL lookup entirely.
+    events.clear()
+    resp2 = test_client.post("/v1/order-book", json=payload)
+    assert resp2.status_code == 200
+    assert events == ["db_close", "kafka_send"]
+    assert db_lookups == 1
+
+    # Cache invalidation forces a fresh DB lookup on the next request.
+    app_state.invalidate_stock_cache("aapl")
+    events.clear()
+    resp3 = test_client.post("/v1/order-book", json=payload)
+    assert resp3.status_code == 200
+    assert events == ["db_lookup:AAPL", "db_close", "kafka_send"]
+    assert db_lookups == 2
+
+
+def test_app_state_caches_detached_copy_of_orm_stock():
+    """Convert SQLAlchemy Stock ORM rows into detached CachedStock instances."""
+    orm_stock = DbStock(
+        id=uuid4(),
+        ticker="MSFT",
+        company_name="Microsoft Corporation",
+        min_order_size=Decimal(1),
+        max_order_size=Decimal(1_000_000),
+        price_precision=4,
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+    cached = app_state.cache_stock(orm_stock)
+    assert isinstance(cached, CachedStock)
+    assert cached.id == orm_stock.id
+    assert cached.ticker == "MSFT"
+    assert cached.price_precision == 4
+    assert app_state.get_cached_stock("msft") == cached

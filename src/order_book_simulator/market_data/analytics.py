@@ -1,4 +1,4 @@
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
@@ -119,12 +119,17 @@ class MarketDataAnalytics:
     async def record_state_from_order_book(
         self,
         stock_id: UUID,
-        bid_levels: list[PriceLevel],
-        ask_levels: list[PriceLevel],
-        last_trade_price: Decimal | None,
-        last_trade_quantity: Decimal | None,
+        bid_levels: Sequence[PriceLevel] | None = None,
+        ask_levels: Sequence[PriceLevel] | None = None,
+        last_trade_price: Decimal | None = None,
+        last_trade_quantity: Decimal | None = None,
         trades: list[dict[str, Any]] | None = None,
         sequence_number: int | None = None,
+        *,
+        best_bid: Decimal | None = None,
+        best_ask: Decimal | None = None,
+        bid_depth: Decimal | None = None,
+        ask_depth: Decimal | None = None,
     ) -> None:
         """Record order book state to Redis Stream using actual PriceLevels.
 
@@ -132,14 +137,22 @@ class MarketDataAnalytics:
         entry already recorded that sequence number or a newer one so crash
         replay of an uncommitted Kafka offset does not duplicate entries.
 
+        Callers that track running depths and top-of-book prices on OrderBook
+        can pass ``best_bid``, ``best_ask``, ``bid_depth``, and ``ask_depth``
+        directly to avoid O(L) level scans.
+
         Args:
             stock_id: Unique identifier of the stock.
-            bid_levels: List of bid price levels from the order book.
-            ask_levels: List of ask price levels from the order book.
+            bid_levels: Optional sequence of bid price levels.
+            ask_levels: Optional sequence of ask price levels.
             last_trade_price: Price of the last trade, if any.
             last_trade_quantity: Quantity of the last trade, if any.
             trades: All fills executed during this book update, if any.
             sequence_number: Optional monotonic delta sequence watermark.
+            best_bid: Optional precomputed best bid price.
+            best_ask: Optional precomputed best ask price.
+            bid_depth: Optional precomputed total bid depth.
+            ask_depth: Optional precomputed total ask depth.
         """
         stream_key = self._get_stream_key(stock_id)
         if sequence_number is not None:
@@ -147,22 +160,61 @@ class MarketDataAnalytics:
             if latest_seq is not None and latest_seq >= sequence_number:
                 return
 
-        best_bid = max(bid_levels, key=lambda x: x.price).price if bid_levels else None
-        best_ask = min(ask_levels, key=lambda x: x.price).price if ask_levels else None
+        if bid_depth is not None:
+            resolved_bid_depth = bid_depth
+            resolved_best_bid = best_bid
+        else:
+            bids = bid_levels or ()
+            resolved_best_bid = (
+                best_bid
+                if best_bid is not None
+                else (max(bids, key=lambda x: x.price).price if bids else None)
+            )
+            resolved_bid_depth = sum((level.quantity for level in bids), Decimal(0))
+
+        if ask_depth is not None:
+            resolved_ask_depth = ask_depth
+            resolved_best_ask = best_ask
+        else:
+            asks = ask_levels or ()
+            resolved_best_ask = (
+                best_ask
+                if best_ask is not None
+                else (min(asks, key=lambda x: x.price).price if asks else None)
+            )
+            resolved_ask_depth = sum((level.quantity for level in asks), Decimal(0))
 
         trade_notional = Decimal(0)
         trade_volume = Decimal(0)
         if trades is not None:
             for trade in trades:
-                trade_price = Decimal(str(trade["price"]))
-                trade_qty = Decimal(str(trade["quantity"]))
+                raw_price = trade["price"]
+                raw_qty = trade["quantity"]
+                trade_price = (
+                    raw_price
+                    if isinstance(raw_price, Decimal)
+                    else Decimal(str(raw_price))
+                )
+                trade_qty = (
+                    raw_qty if isinstance(raw_qty, Decimal) else Decimal(str(raw_qty))
+                )
                 trade_notional += trade_price * trade_qty
                 trade_volume += trade_qty
             if trades:
                 if last_trade_price is None:
-                    last_trade_price = Decimal(str(trades[-1]["price"]))
+                    raw_last_price = trades[-1]["price"]
+                    last_trade_price = (
+                        raw_last_price
+                        if isinstance(raw_last_price, Decimal)
+                        else Decimal(str(raw_last_price))
+                    )
                 if last_trade_quantity is None:
-                    last_trade_quantity = Decimal(str(trades[-1]["quantity"]))
+                    raw_last_qty = trades[-1]["quantity"]
+                    last_trade_quantity = (
+                        raw_last_qty
+                        if isinstance(raw_last_qty, Decimal)
+                        else Decimal(str(raw_last_qty))
+                    )
         elif last_trade_price is not None and last_trade_quantity is not None:
             trade_notional = last_trade_price * last_trade_quantity
             trade_volume = last_trade_quantity
@@ -172,14 +224,14 @@ class MarketDataAnalytics:
 
         market_data: dict[str, Any] = {
             "timestamp": now.isoformat(),
-            "mid_price": str((best_bid + best_ask) / 2)
-            if best_bid is not None and best_ask is not None
+            "mid_price": str((resolved_best_bid + resolved_best_ask) / 2)
+            if resolved_best_bid is not None and resolved_best_ask is not None
             else "",
-            "spread": str(best_ask - best_bid)
-            if best_bid is not None and best_ask is not None
+            "spread": str(resolved_best_ask - resolved_best_bid)
+            if resolved_best_bid is not None and resolved_best_ask is not None
             else "",
-            "bid_depth": str(sum(level.quantity for level in bid_levels)),
-            "ask_depth": str(sum(level.quantity for level in ask_levels)),
+            "bid_depth": str(resolved_bid_depth),
+            "ask_depth": str(resolved_ask_depth),
             "last_trade_price": str(last_trade_price)
             if last_trade_price is not None
             else "",
