@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import random
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from inspect import isawaitable
@@ -8,7 +10,7 @@ from inspect import isawaitable
 import aiohttp
 import orjson
 
-from order_book_simulator.common.models import OrderRequest
+from order_book_simulator.common.models import OrderRequest, OrderType
 from order_book_simulator.simulator.market_simulator_stats import MarketSimulatorStats
 from order_book_simulator.simulator.random_order_generator import (
     RandomOrderGenerator,
@@ -34,9 +36,11 @@ class MarketSimulator:
         rate_increase_threshold: Achievement ratio needed to increase rate
         rate_decrease_threshold: Achievement ratio that triggers decrease
         stats_interval: Seconds between stats reports
-        num_workers: Number of worker processes
-        queue_size: Maximum size of the order queue
-        num_producers: Number of parallel order producers
+        num_workers: Number of async order worker tasks.
+        queue_size: Maximum size of the order queue.
+        num_producers: Number of parallel order producers.
+        cancel_ratio: Probability of cancelling a tracked resting limit order.
+        max_tracked_orders: Maximum tracked resting limit orders retained.
     """
 
     def __init__(
@@ -57,6 +61,8 @@ class MarketSimulator:
         rate_increase_threshold: float = 0.95,
         rate_decrease_threshold: float = 0.8,
         num_producers: int = 8,
+        cancel_ratio: float = 0.2,
+        max_tracked_orders: int = 2000,
     ):
         """
         Initialises the market simulator.
@@ -67,21 +73,33 @@ class MarketSimulator:
             min_order_sizes: Minimum order size for each ticker
             max_order_sizes: Maximum order size for each ticker
             initial_orders_per_second: Starting order rate
-            mode: "fixed" or "variable" rate mode
+            rate_mode: "fixed" or "variable" rate mode
             rate_increase_factor: Factor to multiply rate by when increasing
             rate_decrease_factor: Factor to multiply rate by when decreasing
             rate_adjustment_interval: Seconds between rate adjustments
             min_adjustment_wait: Minimum seconds between adjustments
             stats_interval: Seconds between stats reports
-            num_workers: Number of worker processes
+            num_workers: Number of async order worker tasks
             queue_size: Maximum size of the order queue
             rate_increase_threshold: Achievement ratio needed to increase rate
             rate_decrease_threshold: Achievement ratio that triggers decrease
             num_producers: Number of parallel order producers
+            cancel_ratio: Fraction of worker actions that cancel tracked
+                resting limit orders, in [0.0, 1.0)
+            max_tracked_orders: Maximum number of submitted limit orders kept
+                in the bounded cancellation ring buffer
         """
         self.rate_mode = rate_mode.lower()
         if self.rate_mode not in ["fixed", "variable"]:
             raise ValueError("Mode must be either 'fixed' or 'variable'")
+        if not 0.0 <= cancel_ratio < 1.0:
+            raise ValueError("cancel_ratio must be in [0.0, 1.0)")
+        if max_tracked_orders <= 0:
+            raise ValueError("max_tracked_orders must be greater than zero")
+
+        self.cancel_ratio = cancel_ratio
+        self.max_tracked_orders = max_tracked_orders
+        self._tracked_orders: deque[tuple[str, str]] = deque(maxlen=max_tracked_orders)
 
         self.price_state = SharedPriceState(base_prices=base_prices)
         self.generator = RandomOrderGenerator(
@@ -283,23 +301,37 @@ class MarketSimulator:
             [OrderRequest, aiohttp.ClientSession | None], bool | Awaitable[bool]
         ],
         session: aiohttp.ClientSession | None = None,
+        cancel_handler: Callable[
+            [str, str, aiohttp.ClientSession | None], bool | Awaitable[bool]
+        ]
+        | None = None,
     ) -> None:
-        """
-        Worker that processes orders from the queue.
+        """Process queued orders and occasional cancellations.
 
         Args:
-            worker_id: Unique identifier for this worker
-            order_handler: Function to process each order
-            session: Optional HTTP session for making requests
+            worker_id: Unique identifier for this worker.
+            order_handler: Callable used to submit each order.
+            session: Optional HTTP session for making requests.
+            cancel_handler: Optional callable used to cancel tracked limit
+                orders with probability ``cancel_ratio``.
         """
         while self.running:
             order = await self.order_queue.get()
-            if order is None:  # Stop signal
+            if order is None:  # Stop signal.
                 self.order_queue.task_done()
                 break
 
             try:
-                result = order_handler(order, session)
+                if (
+                    cancel_handler is not None
+                    and self.cancel_ratio > 0.0
+                    and self._tracked_orders
+                    and random.random() < self.cancel_ratio
+                ):
+                    order_id, ticker = self._tracked_orders.popleft()
+                    result = cancel_handler(order_id, ticker, session)
+                else:
+                    result = order_handler(order, session)
                 success = await result if isawaitable(result) else result
                 if success:
                     self.stats.record_order()
@@ -335,19 +367,41 @@ class MarketSimulator:
 
         return connector, timeout
 
+    async def _track_submitted_order(
+        self,
+        response: aiohttp.ClientResponse,
+        ticker: str,
+    ) -> None:
+        """Record the returned order ID for a submitted resting limit order.
+
+        Args:
+            response: HTTP 200 response from the gateway order endpoint.
+            ticker: Ticker symbol associated with the submitted order.
+        """
+        try:
+            payload = await response.json()
+        except ValueError, aiohttp.ContentTypeError:
+            return
+        if isinstance(payload, dict):
+            order_id = payload.get("id")
+            if isinstance(order_id, str) and order_id:
+                self._tracked_orders.append((order_id, ticker))
+
     async def _send_order_http(
         self, order: OrderRequest, session: aiohttp.ClientSession | None, api_url: str
     ) -> bool:
-        """
-        Sends a single order to the server via HTTP.
+        """Send a single order to the gateway via HTTP.
+
+        Records the gateway-assigned order ID in the bounded tracked-orders
+        deque when a limit order is accepted with HTTP 200.
 
         Args:
-            order: The order to send
-            session: The HTTP session to use
-            api_url: The URL of the API to send the order to
+            order: Order request to submit.
+            session: HTTP session used to issue the request.
+            api_url: Gateway base URL.
 
         Returns:
-            True if the order was sent successfully, False otherwise.
+            True if the order was accepted with HTTP 200, False otherwise.
         """
         if not session:
             return False
@@ -365,9 +419,44 @@ class MarketSimulator:
                     "client_order_id": order.client_order_id,
                 },
             ) as response:
-                return response.status == 200
+                if response.status != 200:
+                    return False
+                if order.type == OrderType.LIMIT:
+                    await self._track_submitted_order(response, order.ticker)
+                return True
         except (TimeoutError, aiohttp.ClientError) as e:
             logger.error(f"Error sending order: {e}")
+            return False
+
+    async def _cancel_order_http(
+        self,
+        order_id: str,
+        ticker: str,
+        session: aiohttp.ClientSession | None,
+        api_url: str,
+    ) -> bool:
+        """Send a cancellation request for a tracked resting order via HTTP.
+
+        Args:
+            order_id: Gateway order ID to cancel.
+            ticker: Ticker symbol for the resting order.
+            session: HTTP session used to issue the request.
+            api_url: Gateway base URL.
+
+        Returns:
+            True if the cancellation request returned HTTP 200, False
+            otherwise.
+        """
+        if not session:
+            return False
+        try:
+            async with session.delete(
+                f"{api_url.rstrip('/')}/v1/order-book/orders/{order_id}",
+                params={"ticker": ticker},
+            ) as response:
+                return response.status == 200
+        except (TimeoutError, aiohttp.ClientError) as e:
+            logger.error(f"Error cancelling order {order_id}: {e}")
             return False
 
     async def run_with_http(self, api_url: str) -> None:
@@ -390,6 +479,9 @@ class MarketSimulator:
                 await self.run(
                     lambda order, sess: self._send_order_http(order, sess, api_url),
                     session,
+                    cancel_handler=lambda order_id, ticker, sess: (
+                        self._cancel_order_http(order_id, ticker, sess, api_url)
+                    ),
                 )
             except (TimeoutError, aiohttp.ClientError, RuntimeError) as e:
                 logger.error(f"Failed to connect to server: {e}")
@@ -416,17 +508,22 @@ class MarketSimulator:
             [OrderRequest, aiohttp.ClientSession | None], bool | Awaitable[bool]
         ],
         session: aiohttp.ClientSession | None = None,
+        cancel_handler: Callable[
+            [str, str, aiohttp.ClientSession | None], bool | Awaitable[bool]
+        ]
+        | None = None,
     ) -> None:
-        """
-        Core simulation loop with custom order handling.
+        """Run the core simulation loop with custom order handling.
 
-        Starts the stats reporting, rate adjustment, order production and order
-        processing workers. Coordinates all the async tasks and ensures proper
-        cleanup on exit.
+        Starts the stats reporting, rate adjustment, order production, and
+        order processing workers. Coordinates all async tasks and ensures
+        clean cancellation on exit.
 
         Args:
-            order_handler: Function to process each order, can be sync or async
-            session: Optional HTTP session for making requests
+            order_handler: Sync or async callable to process each order.
+            session: Optional HTTP session for making requests.
+            cancel_handler: Optional sync or async callable to cancel tracked
+                resting limit orders.
         """
         self.running = True
         self.start_time = time.time()
@@ -444,7 +541,14 @@ class MarketSimulator:
 
             # Start workers.
             self.workers = [
-                asyncio.create_task(self._order_worker(i, order_handler, session))
+                asyncio.create_task(
+                    self._order_worker(
+                        i,
+                        order_handler,
+                        session,
+                        cancel_handler=cancel_handler,
+                    )
+                )
                 for i in range(self.num_workers)
             ]
 

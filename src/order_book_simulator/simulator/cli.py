@@ -24,6 +24,14 @@ def _positive_int(value: str) -> int:
     return parsed_value
 
 
+def _cancel_ratio(value: str) -> float:
+    """Parse and validate a cancellation ratio in [0.0, 1.0)."""
+    parsed_value = float(value)
+    if not 0.0 <= parsed_value < 1.0:
+        raise argparse.ArgumentTypeError("value must be at least 0.0 and less than 1.0")
+    return parsed_value
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the market simulator command-line parser."""
     parser = argparse.ArgumentParser(
@@ -65,6 +73,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum queued orders (default: %(default)s)",
     )
     parser.add_argument(
+        "--cancel-ratio",
+        type=_cancel_ratio,
+        default=0.2,
+        help=(
+            "Fraction of worker actions that cancel tracked resting orders "
+            "(default: %(default)s)"
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         choices=("DEBUG", "INFO", "WARNING", "ERROR"),
         default="INFO",
@@ -86,6 +103,7 @@ async def run_simulation(args: argparse.Namespace) -> None:
         num_workers=args.workers,
         queue_size=args.queue_size,
         num_producers=args.producers,
+        cancel_ratio=args.cancel_ratio,
     )
     await simulator.run_with_http(args.api_url)
 
