@@ -1,4 +1,5 @@
 import asyncio
+import math
 import random
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -42,13 +43,19 @@ class SharedPriceState:
             ValueError: If volatility, mean reversion, or clamp ratios are
                 invalid.
         """
-        if price_volatility < 0.0:
-            raise ValueError("price_volatility must be non-negative")
+        if not math.isfinite(price_volatility) or price_volatility < 0.0:
+            raise ValueError("price_volatility must be finite and non-negative")
         if not 0.0 <= mean_reversion_speed <= 1.0:
             raise ValueError("mean_reversion_speed must be in [0.0, 1.0]")
-        if min_price_multiplier <= 0.0 or min_price_multiplier > max_price_multiplier:
+        if (
+            not math.isfinite(min_price_multiplier)
+            or not math.isfinite(max_price_multiplier)
+            or min_price_multiplier <= 0.0
+            or min_price_multiplier > max_price_multiplier
+        ):
             raise ValueError(
-                "min_price_multiplier must be positive and <= max_price_multiplier"
+                "min_price_multiplier must be finite, positive, and <= "
+                "max_price_multiplier"
             )
 
         self.base_prices = dict(base_prices)
@@ -132,8 +139,8 @@ class RandomOrderGenerator:
         Raises:
             ValueError: If rate, ratio, or spread parameters are out of range.
         """
-        if orders_per_second <= 0.0:
-            raise ValueError("orders_per_second must be greater than zero")
+        if not math.isfinite(orders_per_second) or orders_per_second <= 0.0:
+            raise ValueError("orders_per_second must be finite and greater than zero")
         if not 0.0 <= market_order_ratio <= 1.0:
             raise ValueError("market_order_ratio must be in [0.0, 1.0]")
         if not 0.0 <= aggressive_limit_ratio <= 1.0:
@@ -162,7 +169,6 @@ class RandomOrderGenerator:
                 mean_reversion_speed=mean_reversion_speed,
             )
         )
-        self._last_prices = self.price_state.prices
         self._client_id = str(uuid4())
 
     @property
@@ -171,8 +177,8 @@ class RandomOrderGenerator:
 
     @orders_per_second.setter
     def orders_per_second(self, value: float) -> None:
-        if value <= 0.0:
-            raise ValueError("orders_per_second must be greater than zero")
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError("orders_per_second must be finite and greater than zero")
         self._orders_per_second = value
         self._sleep_time = 1.0 / value
 

@@ -253,7 +253,8 @@ class MarketSimulator:
             logger.info(
                 f"Stats - Rate: {current_rate:.1f}/s "
                 f"(target: {self.generator.orders_per_second:.1f}/s) | "
-                f"Total Orders: {self.stats.total_orders}"
+                f"Total Orders: {self.stats.total_orders} | "
+                f"Total Cancellations: {self.stats.total_cancellations}"
             )
 
     async def _order_producer(self) -> None:
@@ -323,19 +324,24 @@ class MarketSimulator:
                 break
 
             try:
+                is_cancellation = False
                 if (
                     cancel_handler is not None
                     and self.cancel_ratio > 0.0
                     and self._tracked_orders
                     and random.random() < self.cancel_ratio
                 ):
+                    is_cancellation = True
                     order_id, ticker = self._tracked_orders.pop()
                     result = cancel_handler(order_id, ticker, session)
                 else:
                     result = order_handler(order, session)
                 success = await result if isawaitable(result) else result
                 if success:
-                    self.stats.record_order()
+                    if is_cancellation:
+                        self.stats.record_cancellation()
+                    else:
+                        self.stats.record_order()
             except Exception as e:  # noqa: BLE001
                 # Keep one injected handler failure from terminating the worker.
                 logger.error(f"Worker {worker_id} error processing order: {e}")

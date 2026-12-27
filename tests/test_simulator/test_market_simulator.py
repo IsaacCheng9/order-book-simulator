@@ -1,6 +1,7 @@
 import asyncio
 import random
 from decimal import Decimal
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -194,23 +195,30 @@ async def test_producer_exception_cancels_sibling_producers_without_leaks(
 def test_simulator_stats_tracks_counts_and_rolling_rate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Track total counts and evict expired rolling window samples."""
+    """Track orders and cancellations separately while keeping combined rate."""
     timestamps = iter([100.0, 102.0, 107.0])
     monkeypatch.setattr(stats_module.time, "time", lambda: next(timestamps))
     stats = MarketSimulatorStats(window_size=5.0)
 
     assert stats.total_orders == 0
+    assert stats.total_cancellations == 0
     assert stats.get_current_rate() == 0.0
 
-    for _ in range(10):
+    for _ in range(7):
         stats.record_order()
-    assert stats.total_orders == 10
+    for _ in range(3):
+        stats.record_cancellation()
+    assert stats.total_orders == 7
+    assert stats.total_cancellations == 3
     assert stats.get_current_rate() == pytest.approx(5.0)
 
     # Advancing past the 5s window evicts the initial t=100.0 sample.
-    for _ in range(25):
+    for _ in range(20):
         stats.record_order()
-    assert stats.total_orders == 35
+    for _ in range(5):
+        stats.record_cancellation()
+    assert stats.total_orders == 27
+    assert stats.total_cancellations == 8
     assert stats.get_current_rate() == pytest.approx(5.0)
     assert list(stats.window_timestamps) == [102.0, 107.0]
 
@@ -228,7 +236,6 @@ def test_producers_share_single_coherent_price_state() -> None:
     assert len(simulator.producers) == 4
     for producer in simulator.producers:
         assert producer.price_state is simulator.price_state
-        assert producer._last_prices is simulator.price_state.prices
 
     # Advancing the fair price from one producer updates all sibling producers.
     simulator.price_state.prices["AAPL"] = 190.0
@@ -544,7 +551,8 @@ async def test_worker_cancels_tracked_orders_at_configured_cancel_ratio(
         params={"ticker": "TEST"},
     )
     assert list(simulator._tracked_orders) == [("lim-1", "TEST")]
-    assert simulator.stats.total_orders == 3
+    assert simulator.stats.total_orders == 2
+    assert simulator.stats.total_cancellations == 1
 
 
 def test_default_volatility_separates_passive_and_aggressive_cross_rates() -> None:
@@ -764,3 +772,142 @@ async def test_run_with_http_wires_and_dispatches_delete_cancellations(
         assert set(asyncio.all_tasks()) == baseline_tasks
     finally:
         random.setstate(rng_state)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"price_volatility": -0.01}, "price_volatility"),
+        ({"price_volatility": float("nan")}, "price_volatility"),
+        ({"price_volatility": float("inf")}, "price_volatility"),
+        ({"price_volatility": float("-inf")}, "price_volatility"),
+        ({"mean_reversion_speed": -0.1}, "mean_reversion_speed"),
+        ({"mean_reversion_speed": 1.1}, "mean_reversion_speed"),
+        ({"mean_reversion_speed": float("nan")}, "mean_reversion_speed"),
+        ({"mean_reversion_speed": float("inf")}, "mean_reversion_speed"),
+        ({"min_price_multiplier": 0.0}, "min_price_multiplier"),
+        ({"min_price_multiplier": -0.5}, "min_price_multiplier"),
+        (
+            {"min_price_multiplier": 1.3, "max_price_multiplier": 1.2},
+            "min_price_multiplier",
+        ),
+        ({"min_price_multiplier": float("nan")}, "min_price_multiplier"),
+        ({"max_price_multiplier": float("nan")}, "min_price_multiplier"),
+        ({"max_price_multiplier": float("inf")}, "min_price_multiplier"),
+        (
+            {
+                "min_price_multiplier": float("inf"),
+                "max_price_multiplier": float("inf"),
+            },
+            "min_price_multiplier",
+        ),
+    ],
+)
+def test_shared_price_state_rejects_invalid_arguments(
+    kwargs: dict[str, float],
+    match: str,
+) -> None:
+    """Reject out-of-range, NaN, and infinite SharedPriceState parameters."""
+    with pytest.raises(ValueError, match=match):
+        SharedPriceState(base_prices={"AAPL": 175.0}, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"orders_per_second": 0.0}, "orders_per_second"),
+        ({"orders_per_second": -10.0}, "orders_per_second"),
+        ({"orders_per_second": float("nan")}, "orders_per_second"),
+        ({"orders_per_second": float("inf")}, "orders_per_second"),
+        ({"orders_per_second": float("-inf")}, "orders_per_second"),
+        ({"market_order_ratio": -0.1}, "market_order_ratio"),
+        ({"market_order_ratio": 1.1}, "market_order_ratio"),
+        ({"market_order_ratio": float("nan")}, "market_order_ratio"),
+        ({"market_order_ratio": float("inf")}, "market_order_ratio"),
+        ({"aggressive_limit_ratio": -0.1}, "aggressive_limit_ratio"),
+        ({"aggressive_limit_ratio": 1.1}, "aggressive_limit_ratio"),
+        ({"aggressive_limit_ratio": float("nan")}, "aggressive_limit_ratio"),
+        ({"aggressive_limit_ratio": float("inf")}, "aggressive_limit_ratio"),
+        ({"max_spread_ticks": 0}, "max_spread_ticks"),
+        ({"max_spread_ticks": -2}, "max_spread_ticks"),
+    ],
+)
+def test_random_order_generator_rejects_invalid_arguments(
+    kwargs: dict[str, Any],
+    match: str,
+) -> None:
+    """Reject out-of-range, NaN, and infinite RandomOrderGenerator arguments."""
+    with pytest.raises(ValueError, match=match):
+        RandomOrderGenerator(
+            tickers=["AAPL"],
+            base_prices={"AAPL": 175.0},
+            min_order_sizes={"AAPL": Decimal(1)},
+            max_order_sizes={"AAPL": Decimal(10)},
+            **kwargs,
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_rate",
+    [0.0, -5.0, float("nan"), float("inf"), float("-inf")],
+)
+def test_orders_per_second_setter_validates_rate(invalid_rate: float) -> None:
+    """Reject non-positive, NaN, and infinite rates in orders_per_second setter."""
+    generator = RandomOrderGenerator(
+        tickers=["AAPL"],
+        base_prices={"AAPL": 175.0},
+        min_order_sizes={"AAPL": Decimal(1)},
+        max_order_sizes={"AAPL": Decimal(10)},
+        orders_per_second=50.0,
+    )
+
+    with pytest.raises(ValueError, match="orders_per_second"):
+        generator.orders_per_second = invalid_rate
+    assert generator.orders_per_second == 50.0
+
+    generator.orders_per_second = 200.0
+    assert generator.orders_per_second == 200.0
+    assert generator._sleep_time == pytest.approx(0.005)
+
+
+def test_generate_next_price_returns_quantised_mid_when_side_is_none() -> None:
+    """Return quantised fair mid-price directly when side is omitted."""
+    price_state = SharedPriceState(
+        base_prices={"AAPL": 175.126, "PENNY": 0.001},
+        price_volatility=0.0,
+        mean_reversion_speed=0.0,
+    )
+    generator = RandomOrderGenerator(
+        tickers=["AAPL", "PENNY"],
+        base_prices={"AAPL": 175.126, "PENNY": 0.001},
+        min_order_sizes={"AAPL": Decimal(1), "PENNY": Decimal(1)},
+        max_order_sizes={"AAPL": Decimal(10), "PENNY": Decimal(10)},
+        price_state=price_state,
+    )
+
+    assert generator._generate_next_price("AAPL") == Decimal("175.13")
+    assert generator._generate_next_price("PENNY") == Decimal("0.01")
+
+
+@pytest.mark.asyncio
+async def test_track_submitted_order_ignores_malformed_and_missing_id_payloads() -> (
+    None
+):
+    """Ignore invalid JSON responses and payloads without a valid string id."""
+    simulator = MarketSimulator(
+        tickers=["AAPL"],
+        base_prices={"AAPL": 175.0},
+        min_order_sizes={"AAPL": Decimal(1)},
+        max_order_sizes={"AAPL": Decimal(10)},
+    )
+
+    bad_json_response = MagicMock()
+    bad_json_response.json = AsyncMock(side_effect=ValueError("invalid json"))
+    await simulator._track_submitted_order(bad_json_response, "AAPL")
+
+    for payload in ({}, {"id": ""}, {"id": 123}, ["order-1"]):
+        response = MagicMock()
+        response.json = AsyncMock(return_value=payload)
+        await simulator._track_submitted_order(response, "AAPL")
+
+    assert list(simulator._tracked_orders) == []
