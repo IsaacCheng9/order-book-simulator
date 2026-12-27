@@ -1,4 +1,5 @@
 import asyncio
+import random
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -7,12 +8,14 @@ import aiohttp
 import pytest
 
 from order_book_simulator.common.models import OrderRequest, OrderSide, OrderType
+from order_book_simulator.matching.order_book import OrderBook
 from order_book_simulator.simulator import (
     market_simulator as simulator_module,
 )
 from order_book_simulator.simulator import (
     market_simulator_stats as stats_module,
 )
+from order_book_simulator.simulator.cli import DEFAULT_STOCK_PRICES
 from order_book_simulator.simulator.market_simulator import MarketSimulator
 from order_book_simulator.simulator.market_simulator_stats import (
     MarketSimulatorStats,
@@ -362,7 +365,7 @@ def _make_response_cm(
 
 @pytest.mark.asyncio
 async def test_send_order_http_tracks_limit_orders_in_bounded_buffer() -> None:
-    """Track only accepted limit order IDs in the bounded ring buffer."""
+    """Track only accepted passive limit order IDs in the bounded ring buffer."""
     simulator = MarketSimulator(
         tickers=["AAPL"],
         base_prices={"AAPL": 175.0},
@@ -375,17 +378,46 @@ async def test_send_order_http_tracks_limit_orders_in_bounded_buffer() -> None:
         side_effect=[
             _make_response_cm(200, {"id": "order-1"}),
             _make_response_cm(200, {"id": "order-market"}),
+            _make_response_cm(200, {"id": "order-aggressive-buy"}),
+            _make_response_cm(200, {"id": "order-aggressive-sell"}),
             _make_response_cm(200, {"id": "order-2"}),
             _make_response_cm(200, {"id": "order-3"}),
             _make_response_cm(500, {"id": "order-failed"}),
         ]
     )
 
-    limit_order = OrderRequest(
+    passive_buy = OrderRequest(
         user_id=uuid4(),
         ticker="AAPL",
         type=OrderType.LIMIT,
         side=OrderSide.BUY,
+        price=Decimal("174.95"),
+        quantity=Decimal(5),
+        time_in_force="DAY",
+    )
+    passive_sell = OrderRequest(
+        user_id=uuid4(),
+        ticker="AAPL",
+        type=OrderType.LIMIT,
+        side=OrderSide.SELL,
+        price=Decimal("175.05"),
+        quantity=Decimal(5),
+        time_in_force="DAY",
+    )
+    aggressive_buy = OrderRequest(
+        user_id=uuid4(),
+        ticker="AAPL",
+        type=OrderType.LIMIT,
+        side=OrderSide.BUY,
+        price=Decimal("175.05"),
+        quantity=Decimal(5),
+        time_in_force="DAY",
+    )
+    aggressive_sell = OrderRequest(
+        user_id=uuid4(),
+        ticker="AAPL",
+        type=OrderType.LIMIT,
+        side=OrderSide.SELL,
         price=Decimal("174.95"),
         quantity=Decimal(5),
         time_in_force="DAY",
@@ -400,13 +432,15 @@ async def test_send_order_http_tracks_limit_orders_in_bounded_buffer() -> None:
         time_in_force="DAY",
     )
 
-    assert await simulator._send_order_http(limit_order, session, "http://gw:8000/")
+    assert await simulator._send_order_http(passive_buy, session, "http://gw:8000/")
     assert await simulator._send_order_http(market_order, session, "http://gw:8000/")
-    assert await simulator._send_order_http(limit_order, session, "http://gw:8000/")
-    assert await simulator._send_order_http(limit_order, session, "http://gw:8000/")
-    assert not await simulator._send_order_http(limit_order, session, "http://gw:8000/")
+    assert await simulator._send_order_http(aggressive_buy, session, "http://gw:8000/")
+    assert await simulator._send_order_http(aggressive_sell, session, "http://gw:8000/")
+    assert await simulator._send_order_http(passive_sell, session, "http://gw:8000/")
+    assert await simulator._send_order_http(passive_buy, session, "http://gw:8000/")
+    assert not await simulator._send_order_http(passive_buy, session, "http://gw:8000/")
 
-    # Ring buffer maxlen=2 evicts order-1 and skips market and failed orders.
+    # Ring buffer maxlen=2 evicts order-1 and skips market, aggressive, and failed orders.
     assert list(simulator._tracked_orders) == [
         ("order-2", "AAPL"),
         ("order-3", "AAPL"),
@@ -475,7 +509,7 @@ async def test_worker_cancels_tracked_orders_at_configured_cancel_ratio(
     session.delete = MagicMock(return_value=_make_response_cm(200))
 
     # First two items submit (no tracked orders yet for #1, roll 0.9 >= 0.5
-    # for #2); third item rolls 0.1 < 0.5 and cancels the oldest order (lim-1).
+    # for #2); third item rolls 0.1 < 0.5 and cancels the most recent order (lim-2).
     rolls = iter([0.9, 0.1])
     monkeypatch.setattr(simulator_module.random, "random", lambda: next(rolls))
 
@@ -506,8 +540,227 @@ async def test_worker_cancels_tracked_orders_at_configured_cancel_ratio(
 
     assert session.post.call_count == 2
     session.delete.assert_called_once_with(
-        "http://gateway:8000/v1/order-book/orders/lim-1",
+        "http://gateway:8000/v1/order-book/orders/lim-2",
         params={"ticker": "TEST"},
     )
-    assert list(simulator._tracked_orders) == [("lim-2", "TEST")]
+    assert list(simulator._tracked_orders) == [("lim-1", "TEST")]
     assert simulator.stats.total_orders == 3
+
+
+def test_default_volatility_separates_passive_and_aggressive_cross_rates() -> None:
+    """Keep passive limit orders resting while aggressive limits cross on arrival."""
+    rng_state = random.getstate()
+    try:
+        random.seed(42)
+        tickers = list(DEFAULT_STOCK_PRICES)
+        price_state = SharedPriceState(base_prices=DEFAULT_STOCK_PRICES)
+        generator = RandomOrderGenerator(
+            tickers=tickers,
+            base_prices=DEFAULT_STOCK_PRICES,
+            min_order_sizes={ticker: Decimal(1) for ticker in tickers},
+            max_order_sizes={ticker: Decimal(100) for ticker in tickers},
+            price_state=price_state,
+        )
+        books = {ticker: OrderBook(uuid4(), ticker) for ticker in tickers}
+
+        passive_total = 0
+        passive_matched = 0
+        aggressive_total = 0
+        aggressive_matched = 0
+
+        for _ in range(5_000):
+            order = generator._generate_single_order_randomly()
+            mid_price = max(
+                Decimal("0.01"),
+                Decimal(f"{price_state.get_price(order.ticker):.2f}"),
+            )
+            fills = books[order.ticker].add_order(
+                {
+                    "id": uuid4(),
+                    "user_id": order.user_id,
+                    "order_type": order.type,
+                    "side": order.side,
+                    "price": order.price,
+                    "quantity": order.quantity,
+                    "time_in_force": order.time_in_force,
+                    "client_order_id": order.client_order_id,
+                }
+            )
+            if order.type == OrderType.LIMIT and order.price is not None:
+                is_passive = (
+                    order.side == OrderSide.BUY and order.price < mid_price
+                ) or (order.side == OrderSide.SELL and order.price > mid_price)
+                if is_passive:
+                    passive_total += 1
+                    passive_matched += int(bool(fills))
+                else:
+                    aggressive_total += 1
+                    aggressive_matched += int(bool(fills))
+
+        passive_cross_rate = passive_matched / passive_total
+        aggressive_cross_rate = aggressive_matched / aggressive_total
+
+        assert passive_total > 1_000
+        assert aggressive_total > 300
+        assert passive_cross_rate <= 0.15
+        assert aggressive_cross_rate >= 0.60
+    finally:
+        random.setstate(rng_state)
+
+
+@pytest.mark.asyncio
+async def test_replay_cancellations_remove_majority_live_resting_orders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancel mostly live resting orders when replaying through real OrderBooks."""
+    rng_state = random.getstate()
+    try:
+        random.seed(42)
+        tickers = list(DEFAULT_STOCK_PRICES)
+        simulator = MarketSimulator(
+            tickers=tickers,
+            base_prices=DEFAULT_STOCK_PRICES,
+            min_order_sizes={ticker: Decimal(1) for ticker in tickers},
+            max_order_sizes={ticker: Decimal(100) for ticker in tickers},
+            rate_mode="fixed",
+            stats_interval=60.0,
+            num_workers=1,
+            num_producers=1,
+            queue_size=1,
+        )
+        books = {ticker: OrderBook(uuid4(), ticker) for ticker in tickers}
+        cancel_outcomes: list[bool] = []
+
+        def handle_post(url: str, *, json: dict[str, object]) -> MagicMock:
+            order_id = uuid4()
+            ticker = str(json["ticker"])
+            books[ticker].add_order(
+                {
+                    "id": order_id,
+                    "user_id": json["user_id"],
+                    "order_type": json["type"],
+                    "side": json["side"],
+                    "price": json["price"],
+                    "quantity": json["quantity"],
+                    "time_in_force": json["time_in_force"],
+                    "client_order_id": json["client_order_id"],
+                }
+            )
+            return _make_response_cm(200, {"id": str(order_id)})
+
+        def handle_delete(url: str, *, params: dict[str, str]) -> MagicMock:
+            order_id = url.rsplit("/", maxsplit=1)[-1]
+            ticker = params["ticker"]
+            cancel_outcomes.append(books[ticker].cancel_order(order_id))
+            return _make_response_cm(200)
+
+        session = MagicMock()
+        session.post = MagicMock(side_effect=handle_post)
+        session.delete = MagicMock(side_effect=handle_delete)
+
+        async def finite_orders():
+            producer = simulator.producers[0]
+            for _ in range(4_000):
+                yield producer._generate_single_order_randomly()
+
+        monkeypatch.setattr(
+            simulator.producers[0], "generate_orders_async", finite_orders
+        )
+
+        await simulator.run(
+            lambda order, sess: simulator._send_order_http(
+                order, sess, "http://gateway:8000"
+            ),
+            session,
+            cancel_handler=lambda order_id, ticker, sess: simulator._cancel_order_http(
+                order_id, ticker, sess, "http://gateway:8000"
+            ),
+        )
+
+        assert len(cancel_outcomes) > 200
+        effective_cancel_rate = sum(cancel_outcomes) / len(cancel_outcomes)
+        assert effective_cancel_rate > 0.50
+    finally:
+        random.setstate(rng_state)
+
+
+@pytest.mark.asyncio
+async def test_run_with_http_wires_and_dispatches_delete_cancellations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise run_with_http end-to-end through health, POST, and DELETE."""
+    rng_state = random.getstate()
+    try:
+        random.seed(42)
+        simulator = MarketSimulator(
+            tickers=["AAPL"],
+            base_prices={"AAPL": 175.0},
+            min_order_sizes={"AAPL": Decimal(1)},
+            max_order_sizes={"AAPL": Decimal(10)},
+            initial_orders_per_second=1_000,
+            rate_mode="fixed",
+            stats_interval=60.0,
+            num_workers=1,
+            num_producers=1,
+            queue_size=16,
+            cancel_ratio=0.5,
+        )
+        baseline_tasks = set(asyncio.all_tasks())
+        posted_ids: set[str] = set()
+        delete_calls: list[tuple[str, dict[str, str]]] = []
+        delete_seen = asyncio.Event()
+        post_counter = 0
+
+        def handle_post(url: str, *, json: dict[str, object]) -> MagicMock:
+            nonlocal post_counter
+            post_counter += 1
+            order_id = f"http-order-{post_counter}"
+            posted_ids.add(order_id)
+            return _make_response_cm(200, {"id": order_id})
+
+        def handle_delete(url: str, *, params: dict[str, str]) -> MagicMock:
+            delete_calls.append((url, params))
+            delete_seen.set()
+            return _make_response_cm(200)
+
+        session = MagicMock()
+        session.get = MagicMock(return_value=_make_response_cm(200))
+        session.post = MagicMock(side_effect=handle_post)
+        session.delete = MagicMock(side_effect=handle_delete)
+        session_context = MagicMock()
+        session_context.__aenter__ = AsyncMock(return_value=session)
+        session_context.__aexit__ = AsyncMock(return_value=None)
+
+        monkeypatch.setattr(
+            simulator,
+            "_set_up_http_client_settings",
+            MagicMock(return_value=(MagicMock(), MagicMock())),
+        )
+        monkeypatch.setattr(
+            simulator_module.aiohttp,
+            "ClientSession",
+            MagicMock(return_value=session_context),
+        )
+
+        run_task = asyncio.create_task(simulator.run_with_http("http://gateway:8000"))
+        await asyncio.wait_for(delete_seen.wait(), timeout=2.0)
+
+        simulator.running = False
+        while not simulator.order_queue.empty():
+            simulator.order_queue.get_nowait()
+            simulator.order_queue.task_done()
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+        session.get.assert_called_once_with("http://gateway:8000/v1/health")
+        assert session.post.call_count >= 1
+        assert len(delete_calls) >= 1
+        for url, params in delete_calls:
+            prefix = "http://gateway:8000/v1/order-book/orders/"
+            assert url.startswith(prefix)
+            cancelled_id = url.removeprefix(prefix)
+            assert cancelled_id in posted_ids
+            assert params == {"ticker": "AAPL"}
+        assert not simulator.running
+        assert set(asyncio.all_tasks()) == baseline_tasks
+    finally:
+        random.setstate(rng_state)

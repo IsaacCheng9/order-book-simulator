@@ -10,9 +10,10 @@ from inspect import isawaitable
 import aiohttp
 import orjson
 
-from order_book_simulator.common.models import OrderRequest, OrderType
+from order_book_simulator.common.models import OrderRequest, OrderSide, OrderType
 from order_book_simulator.simulator.market_simulator_stats import MarketSimulatorStats
 from order_book_simulator.simulator.random_order_generator import (
+    TICK_SIZE,
     RandomOrderGenerator,
     SharedPriceState,
 )
@@ -328,7 +329,7 @@ class MarketSimulator:
                     and self._tracked_orders
                     and random.random() < self.cancel_ratio
                 ):
-                    order_id, ticker = self._tracked_orders.popleft()
+                    order_id, ticker = self._tracked_orders.pop()
                     result = cancel_handler(order_id, ticker, session)
                 else:
                     result = order_handler(order, session)
@@ -367,6 +368,26 @@ class MarketSimulator:
 
         return connector, timeout
 
+    def _is_passive_limit_order(self, order: OrderRequest) -> bool:
+        """Return whether an order is a passive limit order relative to mid.
+
+        Args:
+            order: Order request to classify against the shared mid-price.
+
+        Returns:
+            True when ``order`` is a limit order priced below mid for buys or
+            above mid for sells.
+        """
+        if order.type != OrderType.LIMIT or order.price is None:
+            return False
+        fair_price = self.price_state.prices.get(order.ticker)
+        if fair_price is None:
+            return False
+        mid_price = max(TICK_SIZE, Decimal(f"{fair_price:.2f}"))
+        if order.side == OrderSide.BUY:
+            return order.price < mid_price
+        return order.price > mid_price
+
     async def _track_submitted_order(
         self,
         response: aiohttp.ClientResponse,
@@ -393,7 +414,7 @@ class MarketSimulator:
         """Send a single order to the gateway via HTTP.
 
         Records the gateway-assigned order ID in the bounded tracked-orders
-        deque when a limit order is accepted with HTTP 200.
+        deque when a passive limit order is accepted with HTTP 200.
 
         Args:
             order: Order request to submit.
@@ -421,7 +442,7 @@ class MarketSimulator:
             ) as response:
                 if response.status != 200:
                     return False
-                if order.type == OrderType.LIMIT:
+                if self._is_passive_limit_order(order):
                     await self._track_submitted_order(response, order.ticker)
                 return True
         except (TimeoutError, aiohttp.ClientError) as e:

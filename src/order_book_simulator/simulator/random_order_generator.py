@@ -22,7 +22,7 @@ class SharedPriceState:
     def __init__(
         self,
         base_prices: dict[str, float],
-        price_volatility: float = 0.002,
+        price_volatility: float = 0.00005,
         mean_reversion_speed: float = 0.05,
         min_price_multiplier: float = 0.8,
         max_price_multiplier: float = 1.2,
@@ -107,7 +107,7 @@ class RandomOrderGenerator:
         min_order_sizes: dict[str, Decimal],
         max_order_sizes: dict[str, Decimal],
         orders_per_second: float = 100.0,
-        price_volatility: float = 0.002,
+        price_volatility: float = 0.00005,
         market_order_ratio: float = 0.3,
         mean_reversion_speed: float = 0.05,
         aggressive_limit_ratio: float = 0.2,
