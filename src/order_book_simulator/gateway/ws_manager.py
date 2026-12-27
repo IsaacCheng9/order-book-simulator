@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 
 SLOW_CONSUMER_CLOSE_CODE = 1008
 SLOW_CONSUMER_CLOSE_REASON = "Slow consumer; reconnect to resync"
+STREAM_INTERRUPTED_CLOSE_CODE = 1011
+STREAM_INTERRUPTED_CLOSE_REASON = "Market data stream interrupted; reconnect to resync"
 
 
 class ClientConnection:
@@ -43,6 +45,7 @@ class ClientConnection:
         )
         self._bootstrap_buffer: list[dict[str, Any]] = []
         self._overflowed: bool = False
+        self._closed: bool = False
         self._on_disconnect: Callable[[WebSocket], None] | None = on_disconnect
         self._close_task: asyncio.Task[None] | None = None
         self.sender_task: asyncio.Task[None] = asyncio.create_task(self._send_loop())
@@ -121,7 +124,7 @@ class ClientConnection:
         Returns:
             True if the message was enqueued or buffered, False on overflow.
         """
-        if self._overflowed:
+        if self._overflowed or self._closed:
             return False
         if self._bootstrapping:
             if len(self._bootstrap_buffer) >= self._max_bootstrap_buffer:
@@ -149,7 +152,7 @@ class ClientConnection:
             True if live delivery started cleanly, False if the client
             overflowed during bootstrap.
         """
-        if self._overflowed:
+        if self._overflowed or self._closed:
             return False
 
         buffered = self._bootstrap_buffer
@@ -174,8 +177,19 @@ class ClientConnection:
                 return False
         return True
 
-    async def close(self) -> None:
-        """Cancels the sender task and awaits any pending overflow close."""
+    async def close(
+        self,
+        *,
+        code: int | None = None,
+        reason: str = "",
+    ) -> None:
+        """Cancel the sender task, await overflow close, and optionally close socket.
+
+        Args:
+            code: Optional WebSocket close code to send to the client.
+            reason: Optional WebSocket close reason paired with ``code``.
+        """
+        self._closed = True
         self.sender_task.cancel()
         try:
             await self.sender_task
@@ -185,6 +199,11 @@ class ClientConnection:
             try:
                 await self._close_task
             except asyncio.CancelledError:
+                pass
+        elif code is not None:
+            try:
+                await self.websocket.close(code=code, reason=reason)
+            except RuntimeError, WebSocketDisconnect, OSError:
                 pass
 
 
@@ -293,12 +312,32 @@ class WebSocketConnectionManager:
         for client_connection in list(ticker_connections.values()):
             client_connection.enqueue(message)
 
-    async def close_all(self) -> None:
-        """Closes all client connections across all tickers."""
-        for clients in list(self.connections_per_ticker.values()):
-            for client in list(clients.values()):
-                await client.close()
+    async def close_all(
+        self,
+        *,
+        code: int | None = None,
+        reason: str = "",
+    ) -> None:
+        """Close all client connections across all tickers.
+
+        Args:
+            code: Optional WebSocket close code sent to each client.
+            reason: Optional WebSocket close reason paired with ``code``.
+        """
+        clients_to_close = [
+            client
+            for clients in list(self.connections_per_ticker.values())
+            for client in list(clients.values())
+        ]
         self.connections_per_ticker.clear()
+        if not clients_to_close:
+            return
+        if code is None:
+            await asyncio.gather(*(client.close() for client in clients_to_close))
+        else:
+            await asyncio.gather(
+                *(client.close(code=code, reason=reason) for client in clients_to_close)
+            )
 
     def get_connection_count(self, ticker: str) -> int:
         """
@@ -334,6 +373,7 @@ async def redis_pubsub_delta_subscriber(
         max_reconnect_delay: Upper bound in seconds for reconnect backoff.
     """
     delay = reconnect_delay
+    had_outage = False
     while True:
         redis: Redis | None = None
         pubsub: Any = None
@@ -344,6 +384,14 @@ async def redis_pubsub_delta_subscriber(
             pubsub = redis.pubsub()
             await pubsub.psubscribe("ws:deltas:*")
             subscribed = True
+            if had_outage:
+                # Disconnect any client that subscribed while Pub/Sub was down
+                # so it reconnects and re-bootstraps against the live stream.
+                await ws_manager.close_all(
+                    code=STREAM_INTERRUPTED_CLOSE_CODE,
+                    reason=STREAM_INTERRUPTED_CLOSE_REASON,
+                )
+                had_outage = False
             app_state.redis_pubsub_healthy = True
             app_state.redis_pubsub_error = None
             delay = reconnect_delay
@@ -384,9 +432,14 @@ async def redis_pubsub_delta_subscriber(
         except (RedisError, OSError) as exc:
             app_state.redis_pubsub_healthy = False
             app_state.redis_pubsub_error = str(exc)
+            had_outage = True
             logger.warning(
                 f"Redis Pub/Sub subscriber error: {exc}. "
                 f"Reconnecting in {delay:.2f}s..."
+            )
+            await ws_manager.close_all(
+                code=STREAM_INTERRUPTED_CLOSE_CODE,
+                reason=STREAM_INTERRUPTED_CLOSE_REASON,
             )
             should_backoff = True
         except Exception as exc:

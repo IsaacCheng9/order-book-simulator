@@ -9,6 +9,8 @@ from order_book_simulator.gateway import ws_manager as ws_manager_module
 from order_book_simulator.gateway.app_state import app_state
 from order_book_simulator.gateway.ws_manager import (
     SLOW_CONSUMER_CLOSE_CODE,
+    STREAM_INTERRUPTED_CLOSE_CODE,
+    STREAM_INTERRUPTED_CLOSE_REASON,
     ClientConnection,
     WebSocketConnectionManager,
     redis_pubsub_delta_subscriber,
@@ -374,3 +376,120 @@ async def test_redis_pubsub_subscriber_survives_malformed_json_message(monkeypat
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+@pytest.mark.asyncio
+async def test_close_all_sends_close_code_and_reason_when_provided():
+    """Close all registered sockets with the requested close code and reason."""
+    manager = WebSocketConnectionManager()
+    ws_aapl = _mock_ws()
+    ws_aapl.close = AsyncMock()
+    ws_msft = _mock_ws()
+    ws_msft.close = AsyncMock()
+
+    manager.subscribe(ws_aapl, "AAPL")
+    manager.subscribe(ws_msft, "MSFT")
+
+    await manager.close_all(
+        code=STREAM_INTERRUPTED_CLOSE_CODE,
+        reason=STREAM_INTERRUPTED_CLOSE_REASON,
+    )
+
+    ws_aapl.close.assert_awaited_once_with(
+        code=1011,
+        reason="Market data stream interrupted; reconnect to resync",
+    )
+    ws_msft.close.assert_awaited_once_with(
+        code=1011,
+        reason="Market data stream interrupted; reconnect to resync",
+    )
+    assert manager.get_connection_count("AAPL") == 0
+    assert manager.get_connection_count("MSFT") == 0
+
+
+@pytest.mark.asyncio
+async def test_redis_pubsub_drop_disconnects_connected_clients_with_1011(
+    monkeypatch,
+):
+    """Disconnect active clients with code 1011 on Redis Pub/Sub interruption."""
+    attempts = 0
+    first_delta_sent = asyncio.Event()
+    recovered = asyncio.Event()
+    isolated_manager = WebSocketConnectionManager()
+    monkeypatch.setattr(ws_manager_module, "ws_manager", isolated_manager)
+
+    ws = _mock_ws()
+    ws.close = AsyncMock()
+
+    async def record_send(message: dict) -> None:
+        first_delta_sent.set()
+
+    ws.send_json = AsyncMock(side_effect=record_send)
+    isolated_manager.subscribe(ws, "AAPL")
+
+    class FakePubSub:
+        def __init__(self, attempt: int) -> None:
+            self.attempt = attempt
+            self.sent_initial = False
+
+        async def psubscribe(self, pattern: str) -> None:
+            return None
+
+        async def get_message(self, **kwargs):
+            if self.attempt == 1:
+                if not self.sent_initial:
+                    self.sent_initial = True
+                    return {
+                        "type": "pmessage",
+                        "channel": b"ws:deltas:AAPL",
+                        "data": b'[{"sequence_number": 1}]',
+                    }
+                await first_delta_sent.wait()
+                raise RedisConnectionError("redis dropped")
+            recovered.set()
+            await asyncio.sleep(10)
+
+        async def punsubscribe(self, pattern: str) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    class FakeRedisClient:
+        def __init__(self, attempt: int) -> None:
+            self._pubsub = FakePubSub(attempt)
+
+        def pubsub(self):
+            return self._pubsub
+
+        async def aclose(self) -> None:
+            return None
+
+    def fake_from_url(url: str):
+        nonlocal attempts
+        attempts += 1
+        return FakeRedisClient(attempts)
+
+    monkeypatch.setattr(ws_manager_module.Redis, "from_url", fake_from_url)
+    app_state.redis_pubsub_healthy = False
+    app_state.redis_pubsub_error = None
+
+    task = asyncio.create_task(
+        redis_pubsub_delta_subscriber("redis://localhost:6379/0", reconnect_delay=0.01)
+    )
+    try:
+        await asyncio.wait_for(recovered.wait(), timeout=1.0)
+        ws.send_json.assert_awaited_once_with(
+            {"type": "deltas", "data": [{"sequence_number": 1}]}
+        )
+        ws.close.assert_awaited_once_with(
+            code=1011,
+            reason="Market data stream interrupted; reconnect to resync",
+        )
+        assert isolated_manager.get_connection_count("AAPL") == 0
+        assert app_state.redis_pubsub_healthy is True
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await isolated_manager.close_all()
