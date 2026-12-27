@@ -4,8 +4,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from order_book_simulator.simulator import market_simulator as simulator_module
+from order_book_simulator.simulator import (
+    market_simulator as simulator_module,
+)
+from order_book_simulator.simulator import (
+    market_simulator_stats as stats_module,
+)
 from order_book_simulator.simulator.market_simulator import MarketSimulator
+from order_book_simulator.simulator.market_simulator_stats import (
+    MarketSimulatorStats,
+)
 
 
 @pytest.mark.asyncio
@@ -171,3 +179,27 @@ async def test_producer_exception_cancels_sibling_producers_without_leaks(
 
     assert simulator.running is False
     assert set(asyncio.all_tasks()) == baseline_tasks
+
+
+def test_simulator_stats_tracks_counts_and_rolling_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Track total counts and evict expired rolling window samples."""
+    timestamps = iter([100.0, 102.0, 107.0])
+    monkeypatch.setattr(stats_module.time, "time", lambda: next(timestamps))
+    stats = MarketSimulatorStats(window_size=5.0)
+
+    assert stats.total_orders == 0
+    assert stats.get_current_rate() == 0.0
+
+    for _ in range(10):
+        stats.record_order()
+    assert stats.total_orders == 10
+    assert stats.get_current_rate() == pytest.approx(5.0)
+
+    # Advancing past the 5s window evicts the initial t=100.0 sample.
+    for _ in range(25):
+        stats.record_order()
+    assert stats.total_orders == 35
+    assert stats.get_current_rate() == pytest.approx(5.0)
+    assert list(stats.window_timestamps) == [102.0, 107.0]

@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import multiprocessing as mp
 import time
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
@@ -98,18 +97,20 @@ class MarketSimulator:
         self.rate_increase_threshold = rate_increase_threshold
         self.rate_decrease_threshold = rate_decrease_threshold
 
-        # Stats and reporting
+        # Stats and reporting.
         self.stats_interval = stats_interval
         self.stats = MarketSimulatorStats()
-        self.start_time = mp.Value("d", 0.0)
-        self.last_report_time = mp.Value("d", 0.0)
-        self.last_adjustment_time = mp.Value("d", 0.0)
+        self.start_time: float = 0.0
+        self.last_report_time: float = 0.0
+        self.last_adjustment_time: float = 0.0
 
-        # Concurrent processing
+        # Concurrent processing.
         self.num_workers = num_workers
         self.queue_size = queue_size
-        self.order_queue = asyncio.Queue(maxsize=queue_size)
-        self.workers = []
+        self.order_queue: asyncio.Queue[OrderRequest | None] = asyncio.Queue(
+            maxsize=queue_size
+        )
+        self.workers: list[asyncio.Task[None]] = []
         self.running = False
 
         # Producer management
@@ -166,10 +167,7 @@ class MarketSimulator:
             await asyncio.sleep(self.rate_adjustment_interval)
 
             current_time = time.time()
-            if (
-                current_time - self.last_adjustment_time.value
-                < self.min_adjustment_wait
-            ):
+            if current_time - self.last_adjustment_time < self.min_adjustment_wait:
                 continue
 
             current_rate = self.stats.get_current_rate()
@@ -212,7 +210,7 @@ class MarketSimulator:
                 self.consecutive_increases = 0
                 self.consecutive_decreases = 0
 
-            self.last_adjustment_time.value = current_time
+            self.last_adjustment_time = current_time
 
     async def _report_stats(self) -> None:
         """
@@ -422,10 +420,8 @@ class MarketSimulator:
             session: Optional HTTP session for making requests
         """
         self.running = True
-        with self.start_time.get_lock():
-            self.start_time.value = time.time()
-        with self.last_report_time.get_lock():
-            self.last_report_time.value = self.start_time.value
+        self.start_time = time.time()
+        self.last_report_time = self.start_time
 
         # Start stats and rate adjustment tasks.
         stats_task = asyncio.create_task(self._report_stats())
