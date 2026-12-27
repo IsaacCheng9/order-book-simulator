@@ -1,4 +1,6 @@
-from fastapi import APIRouter, WebSocket
+from typing import Annotated
+
+from fastapi import APIRouter, Query, WebSocket
 from redis.exceptions import RedisError
 from starlette.websockets import WebSocketDisconnect
 
@@ -12,7 +14,9 @@ ws_router = APIRouter()
 
 @ws_router.websocket("/{ticker}")
 async def order_book_ws(
-    websocket: WebSocket, ticker: str, last_seen_sequence_number: int | None = None
+    websocket: WebSocket,
+    ticker: str,
+    last_seen_sequence_number: Annotated[int | None, Query(ge=0)] = None,
 ) -> None:
     """
     Handles a WebSocket connection for real-time order book updates.
@@ -103,7 +107,9 @@ async def order_book_ws(
             return
 
         while True:
-            await websocket.receive_text()
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
     except WebSocketDisconnect, RuntimeError, OSError:
         pass
     finally:

@@ -1,12 +1,15 @@
 import asyncio
 from datetime import UTC, datetime
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import pytest
 from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from order_book_simulator.common.cache import order_book_cache
-from order_book_simulator.common.models import OrderSide, OrderType
+from order_book_simulator.common.models import Delta, DeltaType, OrderSide, OrderType
 from order_book_simulator.gateway.app import app
 from order_book_simulator.gateway.ws_manager import ws_manager
 
@@ -181,13 +184,58 @@ def test_ws_reconnect_up_to_date_receives_empty_deltas(matching_engine, monkeypa
         assert data["data"] == []
 
 
-def test_ws_reconnect_evicted_sequence_falls_back_to_snapshot(
-    matching_engine, monkeypatch
-):
+def test_ws_reconnect_evicted_sequence_falls_back_to_snapshot(monkeypatch):
     """
     Tests that a reconnecting client with an evicted sequence number
     falls back to a full snapshot.
     """
+    stock_id = uuid4()
+    snapshot = {
+        "bids": [{"price": "100.00", "quantity": "10.00"}],
+        "asks": [],
+    }
+    evicted_window = [
+        Delta(
+            sequence_number=seq,
+            timestamp=1000.0 + seq,
+            delta_type=DeltaType.LEVEL_UPDATE,
+            ticker="TICKER",
+            side=OrderSide.BUY,
+            price=Decimal("100.00"),
+            quantity=Decimal(10),
+            order_count=1,
+        )
+        for seq in (5, 6, 7)
+    ]
+    asyncio.run(
+        order_book_cache.store_order_book_and_deltas(stock_id, snapshot, evicted_window)
+    )
+
+    _patch_db(monkeypatch, _mock_stock(stock_id))
+
+    client = TestClient(app)
+    # Sequence 0 predates the retained delta window [5, 7], forcing fallback.
+    with client.websocket_connect("/v1/ws/TICKER?last_seen_sequence_number=0") as ws:
+        data = ws.receive_json()
+        assert data["type"] == "snapshot"
+        assert data["data"] == snapshot
+        assert data["current_sequence_number"] == 7
+
+
+def test_ws_rejects_negative_last_seen_sequence_number(monkeypatch):
+    """Reject negative last_seen_sequence_number values during validation."""
+    _patch_db(monkeypatch, _mock_stock(uuid4()))
+
+    client = TestClient(app)
+    with (
+        pytest.raises(WebSocketDisconnect),
+        client.websocket_connect("/v1/ws/TICKER?last_seen_sequence_number=-1"),
+    ):
+        pass
+
+
+def test_ws_handles_binary_frames_without_crashing(matching_engine, monkeypatch):
+    """Ignore client binary frames cleanly instead of raising KeyError."""
     stock_id = uuid4()
     order = {
         "id": str(uuid4()),
@@ -200,20 +248,19 @@ def test_ws_reconnect_evicted_sequence_falls_back_to_snapshot(
         "created_at": datetime.now(UTC),
     }
     asyncio.run(matching_engine.process_order(order))
-
     _patch_db(monkeypatch, _mock_stock(stock_id))
 
     client = TestClient(app)
-    # Use sequence 0, which is before any deltas exist. The cache
-    # stores deltas starting from sequence 1, so requesting
-    # sequence 0 means the client is behind the buffer window.
-    # However, get_deltas_since returns all deltas if seq 0 is
-    # within range. Use a negative number to force eviction.
-    with client.websocket_connect("/v1/ws/TICKER?last_seen_sequence_number=-100") as ws:
-        data = ws.receive_json()
-        assert data["type"] == "snapshot"
-        assert "data" in data
-        assert "current_sequence_number" in data
+    with client.websocket_connect("/v1/ws/TICKER") as ws:
+        snapshot = ws.receive_json()
+        assert snapshot["type"] == "snapshot"
+
+        ws.send_bytes(b"\x00\x01\x02")
+        ws_manager.broadcast({"type": "deltas", "data": [{"seq": 2}]}, "TICKER")
+        live_update = ws.receive_json()
+        assert live_update == {"type": "deltas", "data": [{"seq": 2}]}
+
+    assert ws_manager.get_connection_count("TICKER") == 0
 
 
 def test_ws_lowercase_ticker_subscribes_under_canonical_ticker(

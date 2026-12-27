@@ -129,7 +129,7 @@ async def create_order(
 @order_book_router.get("/collection")
 async def get_order_books() -> dict[str, Any]:
     """
-    Returns all order books and their trades in the system.
+    Returns all order books in the system.
 
     Returns:
         A dictionary of order books keyed by stock ID.
@@ -141,7 +141,6 @@ async def get_order_books() -> dict[str, Any]:
             stock_id: {
                 "bids": book["bids"],
                 "asks": book["asks"],
-                "trades": book.get("trades", []),
             }
             for stock_id, book in order_books.items()
         },
@@ -220,13 +219,14 @@ async def get_order_book(
         snapshot,
         cur_delta_seq_number,
     ) = await order_book_cache.get_order_book_with_sequence(stock.id)
-    trades = await order_book_cache.get_trades(stock.id)
 
     if not snapshot:
         raise HTTPException(
             status_code=404,
             detail=f"No order book found for {ticker}",
         )
+
+    trades = await order_book_cache.get_trades(stock.id)
 
     return {
         "ticker": ticker,

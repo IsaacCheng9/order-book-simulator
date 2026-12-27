@@ -51,10 +51,9 @@ def test_get_all_order_books_with_orders(test_client, matching_engine):
         order_book = data["order_books"][stock_id_str]
         assert "bids" in order_book
         assert "asks" in order_book
+        assert "trades" not in order_book
         assert len(order_book["bids"]) == 1  # Should have our buy order.
         assert len(order_book["asks"]) == 0  # No sell orders.
-        assert "trades" in order_book
-        assert len(order_book["trades"]) == 0  # Only buy orders, so no trades.
 
 
 def test_get_order_book_for_nonexistent_stock(test_client):
@@ -209,3 +208,22 @@ def test_create_order_canonicalises_price_and_quantity_before_kafka(
     assert validate_numeric_20_8(str(sent_record["quantity"]), "quantity") == Decimal(
         10
     )
+
+
+def test_get_order_book_skips_trade_lookup_when_snapshot_missing(
+    test_client, monkeypatch
+):
+    """Avoid reading trades from Redis when the order book snapshot is missing."""
+    stock = SimpleNamespace(id=uuid4(), ticker="AAPL")
+
+    async def mock_get_stock(ticker, db):
+        return stock
+
+    monkeypatch.setattr(router_module, "get_stock_by_ticker", mock_get_stock)
+    get_trades_mock = AsyncMock()
+    monkeypatch.setattr(router_module.order_book_cache, "get_trades", get_trades_mock)
+
+    response = test_client.get("/v1/order-book/AAPL")
+
+    assert response.status_code == 404
+    get_trades_mock.assert_not_awaited()
