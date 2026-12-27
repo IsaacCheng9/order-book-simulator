@@ -155,6 +155,10 @@ class MatchingEngine:
                     "Multicast delta send failed for "
                     f"{delta.ticker} seq={delta.sequence_number}: {exc}"
                 )
+                if delta.sequence_number > 0:
+                    self.multicast_publisher.seed_sequence(
+                        delta.ticker, delta.sequence_number
+                    )
 
     async def _publish_market_data(
         self,

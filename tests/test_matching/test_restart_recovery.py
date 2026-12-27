@@ -107,8 +107,15 @@ class ReplayableKafkaConsumer:
         self._cursor = end
         return {tp: batch}
 
-    async def commit(self) -> None:
-        """Commit the current cursor offset."""
+    async def commit(
+        self,
+        offsets: dict[TopicPartition, int] | None = None,
+    ) -> None:
+        """Commit explicit partition offsets or the current cursor offset."""
+        if offsets is not None:
+            if self._cluster.tp in offsets:
+                self._cluster.committed_offset = offsets[self._cluster.tp]
+            return
         self._cluster.committed_offset = self._cursor
 
     def __aiter__(self) -> ReplayableKafkaConsumer:
@@ -672,6 +679,60 @@ async def test_delayed_assignment_poll_rewinds_prefetched_records(
 
 
 @pytest.mark.asyncio
+async def test_offset_zero_crash_with_dirty_redis_recovers_without_duplicates(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Recover cleanly when crashing before committing the very first offset."""
+    stock_id = uuid4()
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    cluster = InMemoryKafkaCluster()
+    cluster.append(
+        {
+            "type": "order",
+            "id": str(uuid4()),
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "price": "100.00",
+            "quantity": "10",
+            "gateway_received_at": base.isoformat(),
+        }
+    )
+
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", ReplayableKafkaConsumer
+    )
+    ReplayableKafkaConsumer.cluster = cluster
+    ReplayableKafkaConsumer.stop_at_offset = None
+
+    # Clean cold start commits baseline offset 0, then first order writes
+    # snapshot & delta seq 1 to Redis before crashing on Kafka publish.
+    failing_producer = AsyncMock()
+    failing_producer.send_and_wait.side_effect = RuntimeError("broker timeout")
+    first_engine = MatchingEngine(
+        failing_producer, MarketDataAnalytics(order_book_cache.redis)
+    )
+    with pytest.raises(RuntimeError, match="broker timeout"):
+        await OrderConsumer(matching_engine=first_engine).start()
+    assert cluster.committed_offset == 0
+    assert await order_book_cache.get_current_delta_sequence_number(stock_id) == 1
+
+    # Restart resumes live from committed offset 0 without duplicating deltas.
+    recovered_producer = AsyncMock()
+    recovered_engine = MatchingEngine(
+        recovered_producer, MarketDataAnalytics(order_book_cache.redis)
+    )
+    await OrderConsumer(matching_engine=recovered_engine).start()
+
+    assert cluster.committed_offset == 1
+    recovered_producer.send_and_wait.assert_awaited_once()
+    deltas = await order_book_cache.get_deltas_since(stock_id, 0)
+    assert deltas is not None
+    assert [d["sequence_number"] for d in deltas] == [1]
+
+
+@pytest.mark.asyncio
 async def test_missing_committed_offset_with_existing_redis_seq_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -699,17 +760,16 @@ async def test_missing_committed_offset_with_existing_redis_seq_fails_closed(
     ReplayableKafkaConsumer.cluster = cluster
     ReplayableKafkaConsumer.stop_at_offset = None
 
-    # First run writes snapshot & deltas to Redis, then crashes before commit
-    # (or equivalently Kafka expired the group's committed offsets).
-    failing_producer = AsyncMock()
-    failing_producer.send_and_wait.side_effect = RuntimeError("broker timeout")
+    # First run processes and commits offset 0, leaving delta_seq in Redis.
     first_engine = MatchingEngine(
-        failing_producer, MarketDataAnalytics(order_book_cache.redis)
+        AsyncMock(), MarketDataAnalytics(order_book_cache.redis)
     )
-    with pytest.raises(RuntimeError, match="broker timeout"):
-        await OrderConsumer(matching_engine=first_engine).start()
-    assert cluster.committed_offset is None
+    await OrderConsumer(matching_engine=first_engine).start()
+    assert cluster.committed_offset == 1
     assert await order_book_cache.get_current_delta_sequence_number(stock_id) == 1
+
+    # Simulate Kafka expiring the consumer group's committed offsets.
+    cluster.committed_offset = None
 
     # Restart refuses to replay offset 0 as live traffic against newer Redis state.
     recovered_producer = AsyncMock()
@@ -944,3 +1004,294 @@ async def test_startup_replay_seeds_multicast_sequences_before_on_ready(
     await OrderConsumer(matching_engine=engine, on_ready=on_ready).start()
 
     assert call_order == ["seed:AAPL:1", "on_ready"]
+
+
+@pytest.mark.asyncio
+async def test_mid_replay_rebalance_restarts_replay_before_on_ready(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Restart replay cleanly after a mid-replay rebalance before calling on_ready."""
+    stock_id = uuid4()
+    sell_1_id = str(uuid4())
+    sell_2_id = str(uuid4())
+    sell_3_id = str(uuid4())
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+
+    cluster = InMemoryKafkaCluster()
+    for idx, (order_id, price) in enumerate(
+        [(sell_1_id, "100.00"), (sell_2_id, "101.00"), (sell_3_id, "102.00")]
+    ):
+        cluster.append(
+            {
+                "type": "order",
+                "id": order_id,
+                "stock_id": str(stock_id),
+                "ticker": "AAPL",
+                "side": "SELL",
+                "order_type": "LIMIT",
+                "price": price,
+                "quantity": "10",
+                "gateway_received_at": (base + timedelta(seconds=idx)).isoformat(),
+            }
+        )
+    # Offset 3: live cancel targeting the third committed sell.
+    cluster.append(
+        {
+            "type": "cancel",
+            "order_id": sell_3_id,
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "cancelled_at": (base + timedelta(seconds=3)).isoformat(),
+        }
+    )
+    cluster.committed_offset = 3
+
+    class MidReplayRebalancingConsumer(ReplayableKafkaConsumer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.listener: Any = None
+            self._replay_fetches = 0
+            self._rebalanced = False
+
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del topics, pattern
+            self.listener = listener
+
+        async def start(self) -> None:
+            await super().start()
+            if self.listener is not None:
+                self.listener.on_partitions_assigned({self._cluster.tp})
+
+        async def getmany(self, *partitions, timeout_ms=0, max_records=None):
+            self._replay_fetches += 1
+            if (
+                not self._rebalanced
+                and self._replay_fetches == 2
+                and self.listener is not None
+            ):
+                self._rebalanced = True
+                self.listener.on_partitions_revoked({self._cluster.tp})
+                self.listener.on_partitions_assigned({self._cluster.tp})
+                # Mirror aiokafka resetting the fetch cursor to committed_offset.
+                self._cursor = self._cluster.committed_offset or 0
+                tp = partitions[0] if partitions else self._cluster.tp
+                return {tp: []}
+            return await super().getmany(
+                *partitions, timeout_ms=timeout_ms, max_records=max_records
+            )
+
+    MidReplayRebalancingConsumer.cluster = cluster
+    MidReplayRebalancingConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", MidReplayRebalancingConsumer
+    )
+
+    mock_multicast = MagicMock(spec=MulticastPublisher)
+    producer = AsyncMock()
+    engine = MatchingEngine(
+        producer,
+        MarketDataAnalytics(order_book_cache.redis),
+        multicast_publisher=cast(MulticastPublisher, mock_multicast),
+    )
+
+    ready_observations: list[dict[str, Any]] = []
+    consumer: OrderConsumer | None = None
+
+    async def on_ready() -> None:
+        assert consumer is not None
+        book = engine.order_books.get(stock_id)
+        ready_observations.append(
+            {
+                "in_memory_seq": book.delta_buffer.current_sequence if book else 0,
+                "in_memory_orders": len(book.order_id_to_order) if book else 0,
+                "redis_seq": await order_book_cache.get_current_delta_sequence_number(
+                    stock_id
+                ),
+                "seed_calls": list(mock_multicast.seed_sequence.call_args_list),
+                "generations_equal": (
+                    consumer._replayed_generation == consumer._rebalance_generation
+                ),
+            }
+        )
+
+    consumer = OrderConsumer(matching_engine=engine, on_ready=on_ready)
+    await consumer.start()
+
+    assert len(ready_observations) == 1
+    assert ready_observations[0]["in_memory_seq"] == 3
+    assert ready_observations[0]["in_memory_orders"] == 3
+    assert ready_observations[0]["redis_seq"] == 3
+    assert len(ready_observations[0]["seed_calls"]) == 1
+    assert ready_observations[0]["seed_calls"][0].args == ("AAPL", 3)
+    assert ready_observations[0]["generations_equal"] is True
+
+    # Live offset 3 cancelled sell_3 against the rebuilt book.
+    assert cluster.committed_offset == 4
+    producer.send_and_wait.assert_awaited_once()
+    final_book = engine.order_books[stock_id]
+    assert final_book.delta_buffer.current_sequence == 4
+    assert UUID(sell_3_id) not in final_book.order_id_to_order
+    assert len(final_book.order_id_to_order) == 2
+
+
+@pytest.mark.asyncio
+async def test_unstable_mid_replay_rebalances_fail_closed_before_on_ready(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Fail closed without invoking on_ready if rebalances never stabilise."""
+    stock_id = uuid4()
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    cluster = InMemoryKafkaCluster()
+    for idx in range(3):
+        cluster.append(
+            {
+                "type": "order",
+                "id": str(uuid4()),
+                "stock_id": str(stock_id),
+                "ticker": "AAPL",
+                "side": "SELL",
+                "order_type": "LIMIT",
+                "price": f"{100 + idx}.00",
+                "quantity": "10",
+                "gateway_received_at": (base + timedelta(seconds=idx)).isoformat(),
+            }
+        )
+    cluster.committed_offset = 3
+
+    class AlwaysRebalancingConsumer(ReplayableKafkaConsumer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.listener: Any = None
+
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del topics, pattern
+            self.listener = listener
+
+        async def start(self) -> None:
+            await super().start()
+            if self.listener is not None:
+                self.listener.on_partitions_assigned({self._cluster.tp})
+
+        async def getmany(self, *partitions, timeout_ms=0, max_records=None):
+            del timeout_ms, max_records
+            if self.listener is not None:
+                self.listener.on_partitions_revoked({self._cluster.tp})
+                self.listener.on_partitions_assigned({self._cluster.tp})
+            self._cursor = self._cluster.committed_offset or 0
+            tp = partitions[0] if partitions else self._cluster.tp
+            return {tp: []}
+
+    AlwaysRebalancingConsumer.cluster = cluster
+    AlwaysRebalancingConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", AlwaysRebalancingConsumer
+    )
+
+    on_ready = AsyncMock()
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    with pytest.raises(RuntimeError, match="failed to stabilise"):
+        await OrderConsumer(matching_engine=engine, on_ready=on_ready).start()
+
+    on_ready.assert_not_awaited()
+    assert engine.order_books == {}
+
+
+@pytest.mark.asyncio
+async def test_delayed_assignment_with_listener_replays_once_without_redundant_pass(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Avoid a redundant second replay when assignment completes inside getmany."""
+    stock_id = uuid4()
+    sell_id = str(uuid4())
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    cluster = InMemoryKafkaCluster()
+    cluster.append(
+        {
+            "type": "order",
+            "id": sell_id,
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "side": "SELL",
+            "order_type": "LIMIT",
+            "price": "100.00",
+            "quantity": "10",
+            "gateway_received_at": base.isoformat(),
+        }
+    )
+    cluster.append(
+        {
+            "type": "cancel",
+            "order_id": sell_id,
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "cancelled_at": (base + timedelta(seconds=1)).isoformat(),
+        }
+    )
+    cluster.committed_offset = 1
+
+    class DelayedListenerConsumer(ReplayableKafkaConsumer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.listener: Any = None
+            self._assigned = False
+
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del topics, pattern
+            self.listener = listener
+
+        def assignment(self) -> set[TopicPartition]:
+            return {self._cluster.tp} if self._assigned else set()
+
+        async def getmany(self, *partitions, timeout_ms=0, max_records=None):
+            if not self._assigned:
+                self._assigned = True
+                if self.listener is not None:
+                    self.listener.on_partitions_assigned({self._cluster.tp})
+            return await super().getmany(
+                *partitions, timeout_ms=timeout_ms, max_records=max_records
+            )
+
+    DelayedListenerConsumer.cluster = cluster
+    DelayedListenerConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", DelayedListenerConsumer
+    )
+
+    producer = AsyncMock()
+    engine = MatchingEngine(producer, MarketDataAnalytics(order_book_cache.redis))
+    sync_calls = 0
+    original_sync = engine.sync_state_to_cache
+
+    async def spy_sync() -> None:
+        nonlocal sync_calls
+        sync_calls += 1
+        await original_sync()
+
+    monkeypatch.setattr(engine, "sync_state_to_cache", spy_sync)
+
+    consumer = OrderConsumer(matching_engine=engine)
+    replay_calls = 0
+    original_replay = consumer._replay_committed_orders
+
+    async def spy_replay() -> None:
+        nonlocal replay_calls
+        replay_calls += 1
+        await original_replay()
+
+    monkeypatch.setattr(consumer, "_replay_committed_orders", spy_replay)
+
+    await consumer.start()
+
+    assert replay_calls == 1
+    assert sync_calls == 1
+    assert cluster.committed_offset == 2
+    producer.send_and_wait.assert_awaited_once()
+    book = engine.order_books[stock_id]
+    assert book.delta_buffer.current_sequence == 2
+    assert book.ask_levels == {}
