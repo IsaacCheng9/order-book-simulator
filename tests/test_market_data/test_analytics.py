@@ -1493,7 +1493,8 @@ ARGV = {
     '2', '1000-0', '2',
     '7000-0', '7000', '0', '0', '0', '3',
     'trade_notional', '1000.00', 'trade_volume', '10', 'legacy_source_id', '7000-0',
-    '7500-0', '7500', '0', '0', '0', '3',
+    '7500-0', '7500', '0', '0', '0', '4',
+    'timestamp', '2026-01-01T00:00:07.500Z',
     'trade_notional', '1100.00', 'trade_volume', '11', 'legacy_source_id', '7500-0',
 }
 assert(migrate_fn() == 1, 'same-id non-migrated trade must still migrate')
@@ -1507,6 +1508,7 @@ assert(get_field(same_ms_entry, 'event_time_ms') == '7000')
 assert(get_field(same_ms_entry, 'sequence_number') == '9')
 local after_same_ms = state.streams['market_data_trades:s1'][9]
 assert(after_same_ms[1] == '7500-0', '7500-0 strictly > 7000-1 must use explicit ID')
+assert(get_field(after_same_ms, 'timestamp') == '2026-01-01T00:00:07.500Z')
 assert(get_field(after_same_ms, 'event_time_ms') == nil)
 assert(get_field(after_same_ms, 'sequence_number') == '9')
 
@@ -1579,6 +1581,7 @@ async def test_legacy_migration_dispatches_lua_and_aborts_on_stale_fence():
                             "timestamp": legacy_at_2.isoformat(),
                             "last_trade_price": "102.00",
                             "last_trade_quantity": "20",
+                            "sequence_number": "7",
                         },
                     ),
                 ]
@@ -1612,6 +1615,43 @@ async def test_legacy_migration_dispatches_lua_and_aborts_on_stale_fence():
     assert fake_redis.eval_calls[0][2][1] == fence_key
     assert fake_redis.eval_calls[0][2][2] == 1
     assert fake_redis.eval_calls[0][2][4] == 2
+
+    # Verify the packed per-entry ARGV encoding matches the Lua cursor parser.
+    packed_entries = list(fake_redis.eval_calls[0][2][5:])
+    idx = 0
+    decoded_entries: list[tuple[tuple[Any, ...], dict[str, str]]] = []
+    for _ in range(2):
+        meta = tuple(packed_entries[idx : idx + 6])
+        num_pairs = int(meta[5])
+        idx += 6
+        pair_slice = packed_entries[idx : idx + num_pairs * 2]
+        idx += num_pairs * 2
+        field_map = {
+            str(pair_slice[i]): str(pair_slice[i + 1])
+            for i in range(0, len(pair_slice), 2)
+        }
+        decoded_entries.append((meta, field_map))
+    assert idx == len(packed_entries)
+    assert decoded_entries[0][0][:5] == (
+        legacy_id_1,
+        legacy_id_1.split("-")[0],
+        "0",
+        0,
+        0,
+    )
+    assert decoded_entries[0][1]["legacy_source_id"] == legacy_id_1
+    assert decoded_entries[0][1]["trade_notional"] == "1000.00"
+    assert decoded_entries[0][1]["trade_volume"] == "10"
+    assert decoded_entries[1][0][:5] == (
+        legacy_id_2,
+        legacy_id_2.split("-")[0],
+        "0",
+        1,
+        7,
+    )
+    assert decoded_entries[1][1]["legacy_source_id"] == legacy_id_2
+    assert decoded_entries[1][1]["trade_notional"] == "2040.00"
+    assert decoded_entries[1][1]["trade_volume"] == "20"
 
 
 @pytest.mark.asyncio
@@ -2122,3 +2162,57 @@ async def test_python_fallback_batched_migration_single_xrange_and_chunk_fencing
     )
     assert [entry_id for entry_id, _ in chunked_trades] == chunked_ids[:2]
     assert all("event_time_ms" not in fields for _, fields in chunked_trades)
+
+    # Mid-chunk fence advance during the first xadd aborts the remaining entries
+    # in the same chunk without caching stock_id in _migrated_legacy_stocks.
+    monkeypatch.setattr(fake_redis, "xrange", original_xrange)
+    monkeypatch.setattr(analytics_module, "MAX_LEGACY_MIGRATION_BATCH_SIZE", 5)
+    stock_mid_chunk = uuid4()
+    mid_fence_key = f"matcher:fence:{stock_mid_chunk}"
+    mid_ids: list[str] = []
+    for idx in range(3):
+        ts = now - timedelta(seconds=20 - idx)
+        entry_id = f"{int(ts.timestamp() * 1000)}-0"
+        mid_ids.append(entry_id)
+        await fake_redis.xadd(
+            f"market_data:{stock_mid_chunk}",
+            {
+                "timestamp": ts.isoformat(),
+                "last_trade_price": f"{110 + idx}.00",
+                "last_trade_quantity": "5",
+            },
+            id=entry_id,
+        )
+
+    original_xadd = fake_redis.xadd
+    mid_trade_xadds = 0
+
+    async def fence_advancing_xadd(key: str, fields: dict[str, Any], **kwargs: Any):
+        nonlocal mid_trade_xadds
+        result = await original_xadd(key, fields, **kwargs)
+        if key == f"market_data_trades:{stock_mid_chunk}":
+            mid_trade_xadds += 1
+            if mid_trade_xadds == 1:
+                await fake_redis.set(mid_fence_key, 2)
+        return result
+
+    monkeypatch.setattr(fake_redis, "xadd", fence_advancing_xadd)
+
+    mid_applied = await analytics.record_state_from_order_book(
+        stock_id=stock_mid_chunk,
+        trades=[],
+        sequence_number=1,
+        best_bid=Decimal("110.00"),
+        best_ask=Decimal("111.00"),
+        bid_depth=Decimal(10),
+        ask_depth=Decimal(10),
+        fence_key=mid_fence_key,
+        fence_token=1,
+    )
+    assert mid_applied is False
+    assert stock_mid_chunk not in analytics._migrated_legacy_stocks
+    assert mid_trade_xadds == 1
+    mid_trades = await original_xrange(
+        f"market_data_trades:{stock_mid_chunk}", min="-", max="+"
+    )
+    assert [entry_id for entry_id, _ in mid_trades] == [mid_ids[0]]
