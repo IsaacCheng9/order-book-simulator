@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
@@ -7,6 +8,9 @@ from typing import Any
 import orjson
 from fastapi import WebSocket, WebSocketDisconnect
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import RedisError
 
 from order_book_simulator.gateway.app_state import app_state
@@ -15,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 SLOW_CONSUMER_CLOSE_CODE = 1008
 SLOW_CONSUMER_CLOSE_REASON = "Slow consumer; reconnect to resync"
+STREAM_INTERRUPTED_CLOSE_CODE = 1011
+STREAM_INTERRUPTED_CLOSE_REASON = "Market data stream interrupted; reconnect to resync"
 
 
 class ClientConnection:
@@ -43,6 +49,7 @@ class ClientConnection:
         )
         self._bootstrap_buffer: list[dict[str, Any]] = []
         self._overflowed: bool = False
+        self._closed: bool = False
         self._on_disconnect: Callable[[WebSocket], None] | None = on_disconnect
         self._close_task: asyncio.Task[None] | None = None
         self.sender_task: asyncio.Task[None] = asyncio.create_task(self._send_loop())
@@ -121,7 +128,7 @@ class ClientConnection:
         Returns:
             True if the message was enqueued or buffered, False on overflow.
         """
-        if self._overflowed:
+        if self._overflowed or self._closed:
             return False
         if self._bootstrapping:
             if len(self._bootstrap_buffer) >= self._max_bootstrap_buffer:
@@ -149,7 +156,7 @@ class ClientConnection:
             True if live delivery started cleanly, False if the client
             overflowed during bootstrap.
         """
-        if self._overflowed:
+        if self._overflowed or self._closed:
             return False
 
         buffered = self._bootstrap_buffer
@@ -174,9 +181,25 @@ class ClientConnection:
                 return False
         return True
 
-    async def close(self) -> None:
-        """Cancels the sender task and awaits any pending overflow close."""
-        self.sender_task.cancel()
+    def begin_close(self) -> None:
+        """Mark the connection closed and cancel its sender task."""
+        self._closed = True
+        if not self.sender_task.done():
+            self.sender_task.cancel()
+
+    async def close(
+        self,
+        *,
+        code: int | None = None,
+        reason: str = "",
+    ) -> None:
+        """Cancel the sender task, await overflow close, and optionally close socket.
+
+        Args:
+            code: Optional WebSocket close code to send to the client.
+            reason: Optional WebSocket close reason paired with ``code``.
+        """
+        self.begin_close()
         try:
             await self.sender_task
         except asyncio.CancelledError:
@@ -185,6 +208,11 @@ class ClientConnection:
             try:
                 await self._close_task
             except asyncio.CancelledError:
+                pass
+        elif code is not None:
+            try:
+                await self.websocket.close(code=code, reason=reason)
+            except RuntimeError, WebSocketDisconnect, OSError:
                 pass
 
 
@@ -197,6 +225,7 @@ class WebSocketConnectionManager:
         self.connections_per_ticker: dict[str, dict[WebSocket, ClientConnection]] = (
             defaultdict(dict)
         )
+        self._background_close_tasks: set[asyncio.Task[None]] = set()
 
     def _remove_connection(self, websocket: WebSocket, ticker: str) -> None:
         """Remove a closed or overflowed connection without awaiting close."""
@@ -293,12 +322,108 @@ class WebSocketConnectionManager:
         for client_connection in list(ticker_connections.values()):
             client_connection.enqueue(message)
 
-    async def close_all(self) -> None:
-        """Closes all client connections across all tickers."""
-        for clients in list(self.connections_per_ticker.values()):
-            for client in list(clients.values()):
+    @staticmethod
+    async def _close_client_background(
+        client: ClientConnection,
+        *,
+        code: int | None = None,
+        reason: str = "",
+    ) -> None:
+        """Close one client in a background task without surfacing task errors."""
+        try:
+            if code is None:
                 await client.close()
+            else:
+                await client.close(code=code, reason=reason)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Background WebSocket close failed: {exc}")
+
+    def disconnect_all_background(
+        self,
+        *,
+        code: int | None = None,
+        reason: str = "",
+    ) -> None:
+        """Unregister all clients synchronously and close them in the background.
+
+        Used on Redis Pub/Sub drops and reconnects so a stalled WebSocket close
+        handshake cannot block Pub/Sub recovery.
+
+        Args:
+            code: Optional WebSocket close code sent to each client.
+            reason: Optional WebSocket close reason paired with ``code``.
+        """
+        clients_to_close = [
+            client
+            for clients in list(self.connections_per_ticker.values())
+            for client in list(clients.values())
+        ]
         self.connections_per_ticker.clear()
+        if not clients_to_close:
+            return
+
+        for client in clients_to_close:
+            client.begin_close()
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        for client in clients_to_close:
+            task = loop.create_task(
+                self._close_client_background(client, code=code, reason=reason)
+            )
+            self._background_close_tasks.add(task)
+            task.add_done_callback(self._background_close_tasks.discard)
+
+    async def close_all(
+        self,
+        *,
+        code: int | None = None,
+        reason: str = "",
+        background_close_timeout: float = 1.0,
+    ) -> None:
+        """Close all client connections across all tickers.
+
+        Also drains any in-flight background close tasks up to
+        ``background_close_timeout`` seconds and cancels stragglers so shutdown
+        cannot block indefinitely on an unresponsive peer.
+
+        Args:
+            code: Optional WebSocket close code sent to each client.
+            reason: Optional WebSocket close reason paired with ``code``.
+            background_close_timeout: Maximum seconds to wait for pending
+                background close tasks before cancelling them.
+        """
+        clients_to_close = [
+            client
+            for clients in list(self.connections_per_ticker.values())
+            for client in list(clients.values())
+        ]
+        self.connections_per_ticker.clear()
+        if clients_to_close:
+            if code is None:
+                await asyncio.gather(*(client.close() for client in clients_to_close))
+            else:
+                await asyncio.gather(
+                    *(
+                        client.close(code=code, reason=reason)
+                        for client in clients_to_close
+                    )
+                )
+
+        pending_background = [
+            task for task in list(self._background_close_tasks) if not task.done()
+        ]
+        if pending_background:
+            _, still_pending = await asyncio.wait(
+                pending_background, timeout=background_close_timeout
+            )
+            if still_pending:
+                for task in still_pending:
+                    task.cancel()
+                await asyncio.gather(*still_pending, return_exceptions=True)
 
     def get_connection_count(self, ticker: str) -> int:
         """
@@ -320,6 +445,9 @@ async def redis_pubsub_delta_subscriber(
     redis_url: str,
     reconnect_delay: float = 0.5,
     max_reconnect_delay: float = 10.0,
+    subscribe_ack_timeout: float = 5.0,
+    socket_connect_timeout: float = 5.0,
+    socket_timeout: float = 5.0,
 ) -> None:
     """
     Supervised background task that subscribes to Redis Pub/Sub for delta
@@ -332,25 +460,70 @@ async def redis_pubsub_delta_subscriber(
         redis_url: The Redis connection URL.
         reconnect_delay: Initial delay in seconds before reconnecting.
         max_reconnect_delay: Upper bound in seconds for reconnect backoff.
+        subscribe_ack_timeout: Maximum seconds to wait for Redis to
+            acknowledge ``psubscribe`` before treating the connection as
+            failed and reconnecting.
+        socket_connect_timeout: Maximum seconds to wait for the TCP connect
+            handshake to Redis.
+        socket_timeout: Maximum seconds to wait for Redis command writes and
+            handshake reads such as ``CLIENT SETINFO``.
     """
     delay = reconnect_delay
+    poll_timeout = min(1.0, socket_timeout / 2)
     while True:
         redis: Redis | None = None
         pubsub: Any = None
         subscribed = False
         should_backoff = False
         try:
-            redis = Redis.from_url(redis_url)
+            # Disable internal redis-py retries so a dropped Pub/Sub socket
+            # immediately surfaces ConnectionError to the supervisor instead of
+            # opening a hidden replacement connection while health stays True.
+            redis = Redis.from_url(
+                redis_url,
+                socket_connect_timeout=socket_connect_timeout,
+                socket_timeout=socket_timeout,
+                retry=Retry(NoBackoff(), 0, supported_errors=()),
+            )
             pubsub = redis.pubsub()
             await pubsub.psubscribe("ws:deltas:*")
             subscribed = True
+
+            # Wait for the Redis server's psubscribe acknowledgement before
+            # marking fan-out healthy or disconnecting pre-ack clients.
+            ack_deadline = time.monotonic() + subscribe_ack_timeout
+            while True:
+                remaining = ack_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RedisConnectionError(
+                        "Timed out waiting for Redis psubscribe acknowledgement"
+                    )
+                ack_message = await pubsub.get_message(
+                    ignore_subscribe_messages=False,
+                    timeout=min(poll_timeout, remaining),
+                )
+                if ack_message is None:
+                    continue
+                msg_type = ack_message.get("type")
+                if isinstance(msg_type, bytes):
+                    msg_type = msg_type.decode("utf-8", errors="ignore")
+                if msg_type == "psubscribe":
+                    break
+
+            # Disconnect any client that subscribed before psubscribe was
+            # acknowledged (either on initial startup or after an outage) so it
+            # reconnects and re-bootstraps against the live stream.
+            ws_manager.disconnect_all_background(
+                code=STREAM_INTERRUPTED_CLOSE_CODE,
+                reason=STREAM_INTERRUPTED_CLOSE_REASON,
+            )
             app_state.redis_pubsub_healthy = True
             app_state.redis_pubsub_error = None
             delay = reconnect_delay
 
             while True:
                 message = await pubsub.get_message(
-                    ignore_subscribe_messages=True, timeout=1
+                    ignore_subscribe_messages=True, timeout=poll_timeout
                 )
                 if message is None:
                     continue
@@ -388,10 +561,18 @@ async def redis_pubsub_delta_subscriber(
                 f"Redis Pub/Sub subscriber error: {exc}. "
                 f"Reconnecting in {delay:.2f}s..."
             )
+            ws_manager.disconnect_all_background(
+                code=STREAM_INTERRUPTED_CLOSE_CODE,
+                reason=STREAM_INTERRUPTED_CLOSE_REASON,
+            )
             should_backoff = True
         except Exception as exc:
             app_state.redis_pubsub_healthy = False
             app_state.redis_pubsub_error = str(exc)
+            ws_manager.disconnect_all_background(
+                code=STREAM_INTERRUPTED_CLOSE_CODE,
+                reason=STREAM_INTERRUPTED_CLOSE_REASON,
+            )
             raise
         finally:
             if pubsub is not None:

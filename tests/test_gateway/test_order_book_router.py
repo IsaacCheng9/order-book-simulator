@@ -1,10 +1,15 @@
 import asyncio
 from datetime import UTC, datetime
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import pytest
+
+from order_book_simulator.common.events import validate_numeric_20_8
 from order_book_simulator.common.models import OrderSide, OrderType
+from order_book_simulator.gateway import validation as validation_module
 from order_book_simulator.gateway.app_state import app_state
 from order_book_simulator.gateway.routers import order_book_router as router_module
 
@@ -46,10 +51,9 @@ def test_get_all_order_books_with_orders(test_client, matching_engine):
         order_book = data["order_books"][stock_id_str]
         assert "bids" in order_book
         assert "asks" in order_book
+        assert "trades" not in order_book
         assert len(order_book["bids"]) == 1  # Should have our buy order.
         assert len(order_book["asks"]) == 0  # No sell orders.
-        assert "trades" in order_book
-        assert len(order_book["trades"]) == 0  # Only buy orders, so no trades.
 
 
 def test_get_order_book_for_nonexistent_stock(test_client):
@@ -129,3 +133,97 @@ def test_cancel_order_rejects_unknown_ticker(test_client, monkeypatch):
 
     assert response.status_code == 404
     producer.cancel_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "field_name,value",
+    [
+        ("ticker", "AA\x00PL"),
+        ("time_in_force", "GTC\x00"),
+        ("client_order_id", "ord-\x00-1"),
+    ],
+)
+def test_create_order_rejects_nul_bytes_with_422(
+    test_client, monkeypatch, field_name: str, value: str
+):
+    """Return HTTP 422 when string fields contain NUL bytes."""
+    producer = AsyncMock()
+    monkeypatch.setattr(app_state, "producer", producer)
+
+    payload = {
+        "user_id": str(uuid4()),
+        "ticker": "AAPL",
+        "type": OrderType.LIMIT.value,
+        "side": OrderSide.BUY.value,
+        "price": "100.00",
+        "quantity": "10",
+        field_name: value,
+    }
+    response = test_client.post("/v1/order-book", json=payload)
+
+    assert response.status_code == 422
+    producer.send_order.assert_not_awaited()
+
+
+def test_create_order_canonicalises_price_and_quantity_before_kafka(
+    test_client, monkeypatch
+):
+    """Canonicalise high-scale Decimals so Kafka records match OrderBook."""
+    stock = SimpleNamespace(
+        id=uuid4(),
+        ticker="AAPL",
+        min_order_size=Decimal(1),
+        max_order_size=Decimal(1000),
+        price_precision=2,
+    )
+    producer = AsyncMock()
+    monkeypatch.setattr(app_state, "producer", producer)
+
+    async def mock_get_stock(ticker, db):
+        return stock
+
+    monkeypatch.setattr(validation_module, "get_stock_by_ticker", mock_get_stock)
+
+    response = test_client.post(
+        "/v1/order-book",
+        json={
+            "user_id": str(uuid4()),
+            "ticker": "AAPL",
+            "type": OrderType.LIMIT.value,
+            "side": OrderSide.BUY.value,
+            "price": "100.000000000",
+            "quantity": "10.000000000",
+        },
+    )
+
+    assert response.status_code == 200
+    producer.send_order.assert_awaited_once()
+    sent_record = producer.send_order.call_args.args[0]
+    assert str(sent_record["price"]) == "100.00"
+    assert str(sent_record["quantity"]) == "10"
+    # Verify the published strings satisfy the matching engine contract.
+    assert validate_numeric_20_8(str(sent_record["price"]), "price") == Decimal(
+        "100.00"
+    )
+    assert validate_numeric_20_8(str(sent_record["quantity"]), "quantity") == Decimal(
+        10
+    )
+
+
+def test_get_order_book_skips_trade_lookup_when_snapshot_missing(
+    test_client, monkeypatch
+):
+    """Avoid reading trades from Redis when the order book snapshot is missing."""
+    stock = SimpleNamespace(id=uuid4(), ticker="AAPL")
+
+    async def mock_get_stock(ticker, db):
+        return stock
+
+    monkeypatch.setattr(router_module, "get_stock_by_ticker", mock_get_stock)
+    get_trades_mock = AsyncMock()
+    monkeypatch.setattr(router_module.order_book_cache, "get_trades", get_trades_mock)
+
+    response = test_client.get("/v1/order-book/AAPL")
+
+    assert response.status_code == 404
+    get_trades_mock.assert_not_awaited()

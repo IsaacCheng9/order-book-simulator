@@ -10,6 +10,8 @@ from redis.typing import EncodableT, FieldT
 
 from order_book_simulator.common.models import OrderBookState, PriceLevel
 
+DEFAULT_TRADE_STREAM_RETENTION = timedelta(hours=1)
+
 
 class MarketDataAnalytics:
     """
@@ -24,15 +26,24 @@ class MarketDataAnalytics:
         _window_size: Number of entries to maintain in each stream
     """
 
-    def __init__(self, redis_client: Redis) -> None:
+    def __init__(
+        self,
+        redis_client: Redis,
+        *,
+        trade_retention: timedelta = DEFAULT_TRADE_STREAM_RETENTION,
+    ) -> None:
         """
         Creates a new analytics instance.
 
         Args:
-            redis_client: Redis client for storing analytics data
+            redis_client: Redis client for storing analytics data.
+            trade_retention: Minimum age window retained in the trade stream
+                for VWAP queries.
         """
         self.redis = redis_client
-        self._window_size = 1000  # Keep last 1000 entries
+        self._window_size = 1000  # Keep last 1000 depth entries.
+        self._trade_retention = trade_retention
+        self._migrated_legacy_stocks: set[UUID] = set()
 
     def _get_stream_key(self, stock_id: UUID) -> str:
         """
@@ -45,6 +56,27 @@ class MarketDataAnalytics:
             Redis key string for the stock's market data stream
         """
         return f"market_data:{stock_id}"
+
+    def _get_trade_stream_key(self, stock_id: UUID) -> str:
+        """Return the dedicated Redis stream key for a stock's trades.
+
+        Args:
+            stock_id: Unique identifier of the stock.
+
+        Returns:
+            Redis key string for the stock's trade stream.
+        """
+        return f"market_data_trades:{stock_id}"
+
+    async def _get_latest_sequence_number(self, stream_key: str) -> int | None:
+        """Return the latest recorded sequence number in a stream, if any."""
+        latest = await self.redis.xrevrange(stream_key, max="+", min="-", count=1)
+        if not latest:
+            return None
+        has_seq, raw_seq = self._read_stream_field(latest[0][1], "sequence_number")
+        if not has_seq or raw_seq == "":
+            return None
+        return int(raw_seq)
 
     async def record_state(self, state: OrderBookState) -> None:
         """
@@ -111,20 +143,9 @@ class MarketDataAnalytics:
         """
         stream_key = self._get_stream_key(stock_id)
         if sequence_number is not None:
-            latest = await self.redis.xrevrange(stream_key, max="+", min="-", count=1)
-            if latest:
-                latest_fields = latest[0][1]
-                raw_seq = latest_fields.get("sequence_number")
-                if raw_seq is None:
-                    raw_seq = latest_fields.get(b"sequence_number")
-                if raw_seq is not None:
-                    decoded_seq = (
-                        raw_seq.decode()
-                        if isinstance(raw_seq, (bytes, bytearray))
-                        else str(raw_seq)
-                    )
-                    if int(decoded_seq) >= sequence_number:
-                        return
+            latest_seq = await self._get_latest_sequence_number(stream_key)
+            if latest_seq is not None and latest_seq >= sequence_number:
+                return
 
         best_bid = max(bid_levels, key=lambda x: x.price).price if bid_levels else None
         best_ask = min(ask_levels, key=lambda x: x.price).price if ask_levels else None
@@ -147,6 +168,8 @@ class MarketDataAnalytics:
             trade_volume = last_trade_quantity
 
         now = datetime.now(UTC)
+        await self._migrate_legacy_trades(stock_id, now)
+
         market_data: dict[str, Any] = {
             "timestamp": now.isoformat(),
             "mid_price": str((best_bid + best_ask) / 2)
@@ -166,8 +189,48 @@ class MarketDataAnalytics:
             "trade_notional": str(trade_notional) if trade_volume > 0 else "",
             "trade_volume": str(trade_volume) if trade_volume > 0 else "",
         }
+        if trade_volume > 0:
+            # Mark depth entries whose trades live in market_data_trades even
+            # on crash replay so get_vwap() never double-counts or resurrects
+            # expired trades from the depth stream.
+            market_data["trade_stream_mirrored"] = "1"
         if sequence_number is not None:
             market_data["sequence_number"] = str(sequence_number)
+
+        # Write trades to a dedicated age-trimmed stream so high-frequency
+        # non-trade depth updates never evict trades needed by VWAP windows.
+        if trade_volume > 0:
+            trade_stream_key = self._get_trade_stream_key(stock_id)
+            should_record_trade = True
+            if sequence_number is not None:
+                latest_trade_seq = await self._get_latest_sequence_number(
+                    trade_stream_key
+                )
+                if latest_trade_seq is not None and latest_trade_seq >= sequence_number:
+                    should_record_trade = False
+            if should_record_trade:
+                trade_data: dict[str, Any] = {
+                    "timestamp": now.isoformat(),
+                    "trade_notional": str(trade_notional),
+                    "trade_volume": str(trade_volume),
+                    "last_trade_price": str(last_trade_price)
+                    if last_trade_price is not None
+                    else "",
+                    "last_trade_quantity": str(last_trade_quantity)
+                    if last_trade_quantity is not None
+                    else "",
+                }
+                if sequence_number is not None:
+                    trade_data["sequence_number"] = str(sequence_number)
+                min_trade_ms = max(
+                    0, int((now - self._trade_retention).timestamp() * 1000)
+                )
+                await self.redis.xadd(
+                    trade_stream_key,
+                    cast(dict[FieldT, EncodableT], trade_data),
+                    minid=f"{min_trade_ms}-0",
+                    approximate=True,
+                )
 
         await self.redis.xadd(
             stream_key,
@@ -196,9 +259,46 @@ class MarketDataAnalytics:
         # Use '+' as the upper bound so entries in the current millisecond
         # with sequence > 0 (or slight clock skew) are included.
         start_id = f"{start_time}-0"
-        entries = await self.redis.xrange(
+        trade_entries = await self.redis.xrange(
+            self._get_trade_stream_key(stock_id), min=start_id, max="+"
+        )
+        depth_entries = await self.redis.xrange(
             self._get_stream_key(stock_id), min=start_id, max="+"
         )
+
+        # Combine dedicated trade-stream entries with unmirrored legacy entries
+        # from market_data:{stock_id} (e.g. record_state() or pre-upgrade
+        # writers), skipping depth entries already mirrored or migrated to the
+        # trade stream.
+        seen_legacy_source_ids: set[str] = set()
+        entries: list[tuple[Any, dict[Any, Any]]] = []
+        for entry_id, fields in trade_entries:
+            has_legacy_src, legacy_src_id = self._read_stream_field(
+                fields, "legacy_source_id"
+            )
+            if has_legacy_src and legacy_src_id != "":
+                seen_legacy_source_ids.add(legacy_src_id)
+
+            has_event_time, event_time_raw = self._read_stream_field(
+                fields, "event_time_ms"
+            )
+            if (
+                has_event_time
+                and event_time_raw != ""
+                and int(event_time_raw) < start_time
+            ):
+                continue
+            entries.append((entry_id, fields))
+
+        for entry_id, fields in depth_entries:
+            if self._read_stream_field(fields, "trade_stream_mirrored") == (
+                True,
+                "1",
+            ):
+                continue
+            if self._decode_stream_id(entry_id) in seen_legacy_source_ids:
+                continue
+            entries.append((entry_id, fields))
 
         if not entries:
             return None
@@ -206,28 +306,180 @@ class MarketDataAnalytics:
         total_notional = Decimal(0)
         total_volume = Decimal(0)
         for _, fields in entries:
-            has_notional, notional_raw = self._read_stream_field(
-                fields, "trade_notional"
-            )
-            has_volume, volume_raw = self._read_stream_field(fields, "trade_volume")
-            if has_notional and has_volume:
-                if notional_raw != "" and volume_raw != "":
-                    total_notional += Decimal(notional_raw)
-                    total_volume += Decimal(volume_raw)
-                continue
-
-            _, price_raw = self._read_stream_field(fields, "last_trade_price")
-            _, qty_raw = self._read_stream_field(fields, "last_trade_quantity")
-            if price_raw != "" and qty_raw != "":
-                price = Decimal(price_raw)
-                quantity = Decimal(qty_raw)
-                total_notional += price * quantity
-                total_volume += quantity
+            totals = self._extract_trade_totals(fields)
+            if totals is not None:
+                total_notional += totals[0]
+                total_volume += totals[1]
 
         if total_volume <= Decimal(0):
             return None
 
         return total_notional / total_volume
+
+    async def _migrate_legacy_trades(self, stock_id: UUID, now: datetime) -> None:
+        """Copy unmirrored in-retention legacy trades into the trade stream.
+
+        Runs once per stock per analytics instance before new depth writes trim
+        market_data:{stock_id}, preserving original timestamps idempotently.
+
+        Args:
+            stock_id: Unique identifier of the stock.
+            now: Current UTC timestamp used to bound trade retention.
+        """
+        if stock_id in self._migrated_legacy_stocks:
+            return
+
+        stream_key = self._get_stream_key(stock_id)
+        min_trade_ms = max(0, int((now - self._trade_retention).timestamp() * 1000))
+        min_trade_id = f"{min_trade_ms}-0"
+        depth_entries = await self.redis.xrange(stream_key, min=min_trade_id, max="+")
+
+        legacy_trades: list[
+            tuple[str, tuple[int, int], dict[Any, Any], Decimal, Decimal]
+        ] = []
+        for raw_id, fields in depth_entries:
+            if self._read_stream_field(fields, "trade_stream_mirrored") == (
+                True,
+                "1",
+            ):
+                continue
+            totals = self._extract_trade_totals(fields)
+            if totals is None:
+                continue
+            legacy_id = self._decode_stream_id(raw_id)
+            parsed_id = self._parse_stream_id(legacy_id)
+            if parsed_id[0] < min_trade_ms:
+                continue
+            legacy_trades.append((legacy_id, parsed_id, fields, totals[0], totals[1]))
+
+        if not legacy_trades:
+            self._migrated_legacy_stocks.add(stock_id)
+            return
+
+        legacy_trades.sort(key=lambda item: item[1])
+        trade_stream_key = self._get_trade_stream_key(stock_id)
+        latest_trade = await self.redis.xrevrange(
+            trade_stream_key, max="+", min="-", count=1
+        )
+        latest_trade_parsed: tuple[int, int] | None = None
+        latest_trade_seq: int | None = None
+        existing_legacy_ids: set[str] = set()
+        if latest_trade:
+            latest_trade_parsed = self._parse_stream_id(latest_trade[0][0])
+            has_latest_seq, raw_latest_seq = self._read_stream_field(
+                latest_trade[0][1], "sequence_number"
+            )
+            if has_latest_seq and raw_latest_seq != "":
+                latest_trade_seq = int(raw_latest_seq)
+            existing_trade_entries = await self.redis.xrange(
+                trade_stream_key, min=min_trade_id, max="+"
+            )
+            for _, trade_fields in existing_trade_entries:
+                has_src, src_id = self._read_stream_field(
+                    trade_fields, "legacy_source_id"
+                )
+                if has_src and src_id != "":
+                    existing_legacy_ids.add(src_id)
+
+        for legacy_id, parsed_id, fields, trade_notional, trade_volume in legacy_trades:
+            if legacy_id in existing_legacy_ids:
+                continue
+            _, ts_raw = self._read_stream_field(fields, "timestamp")
+            _, last_price_raw = self._read_stream_field(fields, "last_trade_price")
+            _, last_qty_raw = self._read_stream_field(fields, "last_trade_quantity")
+            has_seq, seq_raw = self._read_stream_field(fields, "sequence_number")
+            legacy_seq = int(seq_raw) if has_seq and seq_raw != "" else None
+
+            trade_data: dict[str, Any] = {
+                "timestamp": ts_raw
+                if ts_raw != ""
+                else datetime.fromtimestamp(parsed_id[0] / 1000, tz=UTC).isoformat(),
+                "trade_notional": str(trade_notional),
+                "trade_volume": str(trade_volume),
+                "last_trade_price": last_price_raw,
+                "last_trade_quantity": last_qty_raw,
+                "legacy_source_id": legacy_id,
+            }
+            if latest_trade_parsed is None or latest_trade_parsed < parsed_id:
+                effective_seq = legacy_seq
+                if latest_trade_seq is not None and (
+                    effective_seq is None or effective_seq < latest_trade_seq
+                ):
+                    effective_seq = latest_trade_seq
+                if effective_seq is not None:
+                    trade_data["sequence_number"] = str(effective_seq)
+                    latest_trade_seq = effective_seq
+                await self.redis.xadd(
+                    trade_stream_key,
+                    cast(dict[FieldT, EncodableT], trade_data),
+                    id=legacy_id,
+                    minid=min_trade_id,
+                    approximate=True,
+                )
+                latest_trade_parsed = parsed_id
+            else:
+                # Preserve the original timestamp when market_data_trades
+                # already holds a newer entry ID and cannot accept legacy_id.
+                trade_data["event_time_ms"] = str(parsed_id[0])
+                effective_seq = latest_trade_seq
+                if legacy_seq is not None and (
+                    effective_seq is None or legacy_seq > effective_seq
+                ):
+                    effective_seq = legacy_seq
+                if effective_seq is not None:
+                    trade_data["sequence_number"] = str(effective_seq)
+                    latest_trade_seq = effective_seq
+                added_id = await self.redis.xadd(
+                    trade_stream_key,
+                    cast(dict[FieldT, EncodableT], trade_data),
+                    id="*",
+                    minid=min_trade_id,
+                    approximate=True,
+                )
+                if added_id is not None:
+                    added_parsed = self._parse_stream_id(added_id)
+                    latest_trade_parsed = max(latest_trade_parsed, added_parsed)
+            existing_legacy_ids.add(legacy_id)
+
+        self._migrated_legacy_stocks.add(stock_id)
+
+    @staticmethod
+    def _decode_stream_id(entry_id: Any) -> str:
+        """Decode a string or bytes Redis stream ID safely."""
+        if isinstance(entry_id, (bytes, bytearray)):
+            return entry_id.decode("utf-8")
+        return str(entry_id)
+
+    @classmethod
+    def _parse_stream_id(cls, entry_id: Any) -> tuple[int, int]:
+        """Parse a '<ms>-<seq>' Redis stream ID into an integer tuple."""
+        decoded = cls._decode_stream_id(entry_id)
+        ms_part, _, seq_part = decoded.partition("-")
+        return int(ms_part), int(seq_part or "0")
+
+    @classmethod
+    def _extract_trade_totals(
+        cls, fields: dict[Any, Any]
+    ) -> tuple[Decimal, Decimal] | None:
+        """Extract positive (notional, volume) trade totals from stream fields."""
+        has_notional, notional_raw = cls._read_stream_field(fields, "trade_notional")
+        has_volume, volume_raw = cls._read_stream_field(fields, "trade_volume")
+        if has_notional and has_volume:
+            if notional_raw != "" and volume_raw != "":
+                notional = Decimal(notional_raw)
+                volume = Decimal(volume_raw)
+                if volume > Decimal(0):
+                    return notional, volume
+            return None
+
+        _, price_raw = cls._read_stream_field(fields, "last_trade_price")
+        _, qty_raw = cls._read_stream_field(fields, "last_trade_quantity")
+        if price_raw != "" and qty_raw != "":
+            price = Decimal(price_raw)
+            quantity = Decimal(qty_raw)
+            if quantity > Decimal(0):
+                return price * quantity, quantity
+        return None
 
     @staticmethod
     def _read_stream_field(fields: dict[Any, Any], name: str) -> tuple[bool, str]:
@@ -261,15 +513,15 @@ class MarketDataAnalytics:
             return {}
 
         entry = latest[0][1]
+        _, bid_depth = self._read_stream_field(entry, "bid_depth")
+        _, ask_depth = self._read_stream_field(entry, "ask_depth")
+        _, spread = self._read_stream_field(entry, "spread")
+        _, mid_price = self._read_stream_field(entry, "mid_price")
         return {
-            "bid_depth": Decimal(entry["bid_depth"])
-            if entry["bid_depth"]
-            else Decimal(0),
-            "ask_depth": Decimal(entry["ask_depth"])
-            if entry["ask_depth"]
-            else Decimal(0),
-            "spread": Decimal(entry["spread"]) if entry["spread"] else None,
-            "mid_price": Decimal(entry["mid_price"]) if entry["mid_price"] else None,
+            "bid_depth": Decimal(bid_depth) if bid_depth else Decimal(0),
+            "ask_depth": Decimal(ask_depth) if ask_depth else Decimal(0),
+            "spread": Decimal(spread) if spread else None,
+            "mid_price": Decimal(mid_price) if mid_price else None,
         }
 
     async def get_analytics_stream(

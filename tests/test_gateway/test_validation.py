@@ -15,6 +15,8 @@ from order_book_simulator.gateway.validation import (
     MAX_ORDER_NOTIONAL,
     MAX_ORDER_PRICE,
     _has_valid_price_precision,
+    canonicalize_price,
+    canonicalize_quantity,
     validate_order,
 )
 
@@ -142,6 +144,20 @@ async def test_validate_order_rejects_invalid_price_precision(stock_lookup):
 
 
 @pytest.mark.asyncio
+async def test_validate_order_reports_clamped_precision_in_error_detail(stock_lookup):
+    """Report clamped NUMERIC(20, 8) precision when stock precision exceeds 8."""
+    stock_lookup.price_precision = 12
+
+    with pytest.raises(HTTPException) as exc_info:
+        await validate_order(_order(price=Decimal("100.123456789")), db=_db())
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == (
+        "Limit order price must use at most 8 decimal places"
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("quantity", [Decimal(0), Decimal(-1)])
 async def test_validate_order_rejects_non_positive_quantity(
     stock_lookup,
@@ -258,3 +274,42 @@ def test_order_request_enforces_schema_string_lengths():
             quantity=Decimal(10),
             client_order_id="C" * 101,
         )
+
+
+@pytest.mark.parametrize(
+    "field_name,value",
+    [
+        ("ticker", "AA\x00PL"),
+        ("time_in_force", "GTC\x00"),
+        ("client_order_id", "ord-\x00-1"),
+    ],
+)
+def test_order_request_rejects_nul_bytes(field_name: str, value: str):
+    """Reject NUL bytes in string fields before reaching Kafka or Postgres."""
+    payload = {
+        "user_id": uuid4(),
+        "ticker": "AAPL",
+        "type": OrderType.LIMIT,
+        "side": OrderSide.BUY,
+        "price": Decimal("100.00"),
+        "quantity": Decimal(10),
+        field_name: value,
+    }
+    with pytest.raises(ValidationError, match="NUL bytes"):
+        OrderRequest.model_validate(payload)
+
+
+def test_canonicalize_price_and_quantity_strip_excess_precision():
+    """Normalise excess trailing zeros and exponents to NUMERIC(20, 8) scale."""
+    price = canonicalize_price(Decimal("100.000000000"), price_precision=2)
+    assert price == Decimal("100.00")
+    assert str(price) == "100.00"
+    assert canonicalize_price(None, price_precision=2) is None
+
+    quantity = canonicalize_quantity(Decimal("10.000000000"))
+    assert quantity == Decimal(10)
+    assert str(quantity) == "10"
+
+    sci_quantity = canonicalize_quantity(Decimal("1E+2"))
+    assert sci_quantity == Decimal(100)
+    assert str(sci_quantity) == "100"
