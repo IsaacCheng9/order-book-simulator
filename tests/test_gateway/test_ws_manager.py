@@ -1266,3 +1266,69 @@ async def test_broadcast_serialises_once_with_orjson_and_sends_text_to_all(
     for ws in sockets:
         ws.send_json.assert_not_called()
     await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_complete_bootstrap_reuses_pre_serialised_payload_unless_filtered(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Reuse broadcast JSON for unfiltered batches; re-encode only filtered."""
+    manager = WebSocketConnectionManager()
+    sent_payloads: list[str] = []
+    ws = _mock_ws()
+
+    async def _record_send(text_payload: str) -> None:
+        sent_payloads.append(text_payload)
+
+    ws.send_text = AsyncMock(side_effect=_record_send)
+    client = manager.subscribe(ws, "AAPL", bootstrap=True)
+
+    serialise_calls: list[tuple[dict, str]] = []
+    original_serialise = ws_manager_module._serialise_ws_payload
+
+    def spy_serialise(message: dict) -> str:
+        encoded = original_serialise(message)
+        serialise_calls.append((message, encoded))
+        return encoded
+
+    monkeypatch.setattr(ws_manager_module, "_serialise_ws_payload", spy_serialise)
+
+    all_newer_batch = {
+        "type": "deltas",
+        "data": [{"sequence_number": 6}, {"sequence_number": 7}],
+    }
+    mixed_batch = {
+        "type": "deltas",
+        "data": [{"sequence_number": 4}, {"sequence_number": 8}],
+    }
+    non_delta_message = {"type": "heartbeat", "ts": 123}
+
+    try:
+        manager.broadcast(all_newer_batch, "AAPL")
+        manager.broadcast(mixed_batch, "AAPL")
+        manager.broadcast(non_delta_message, "AAPL")
+
+        assert len(serialise_calls) == 3
+        assert sent_payloads == []
+        pre_serialised_all_newer = serialise_calls[0][1]
+        pre_serialised_non_delta = serialise_calls[2][1]
+
+        assert manager.complete_bootstrap(ws, "AAPL", baseline_sequence=5) is True
+        await asyncio.wait_for(client.queue.join(), timeout=1.0)
+
+        # Only the partially filtered mixed batch is re-serialised on flush;
+        # the all-newer delta batch and non-delta message reuse broadcast text.
+        assert len(serialise_calls) == 4
+        assert serialise_calls[3][0] == {
+            "type": "deltas",
+            "data": [{"sequence_number": 8}],
+        }
+        assert len(sent_payloads) == 3
+        assert sent_payloads[0] is pre_serialised_all_newer
+        assert orjson.loads(sent_payloads[1]) == {
+            "type": "deltas",
+            "data": [{"sequence_number": 8}],
+        }
+        assert sent_payloads[2] is pre_serialised_non_delta
+    finally:
+        await manager.close_all()

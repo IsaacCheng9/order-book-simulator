@@ -1191,6 +1191,176 @@ async def test_persist_batch_executemany_coalescing_fk_order_and_idempotency_sql
     await engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_persist_batch_legacy_trade_only_stubs_and_intra_batch_trade_dedup_sqlite(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Insert deduplicated fallback stubs before trades via executemany."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+
+    @sa_event.listens_for(engine.sync_engine, "connect")
+    def _enable_sqlite_fks(dbapi_connection: Any, connection_record: Any) -> None:
+        del connection_record
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+        session_factory = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+        monkeypatch.setattr(db_consumer_module, "AsyncSessionLocal", session_factory)
+
+        stock_id = uuid4()
+        shared_seller_id = uuid4()
+        buyer_1_id = uuid4()
+        buyer_2_id = uuid4()
+        trade_1_id = uuid4()
+        trade_2_id = uuid4()
+        t0 = "2026-07-26T12:00:00+00:00"
+        t1 = "2026-07-26T12:00:01+00:00"
+        now_dt = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+
+        async with session_factory() as session, session.begin():
+            await session.execute(
+                text("""
+                    INSERT INTO stock (
+                        id, ticker, company_name, min_order_size,
+                        max_order_size, price_precision, created_at, updated_at
+                    ) VALUES (
+                        :id, :ticker, :company_name, :min_order_size,
+                        :max_order_size, :price_precision, :created_at, :updated_at
+                    )
+                """),
+                {
+                    "id": stock_id.hex,
+                    "ticker": "AAPL",
+                    "company_name": "Apple Inc.",
+                    "min_order_size": 1,
+                    "max_order_size": 1000,
+                    "price_precision": 2,
+                    "created_at": now_dt,
+                    "updated_at": now_dt,
+                },
+            )
+
+        # Legacy trade-only events (no order_updates): two trades share
+        # shared_seller_id, and trade_1_id is duplicated within the same batch.
+        legacy_event_1 = {
+            "schema_version": 1,
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "timestamp": t0,
+            "order_updates": [],
+            "trades": [
+                {
+                    "id": str(trade_1_id),
+                    "price": "100.00",
+                    "quantity": "4",
+                    "buyer_order_id": str(buyer_1_id),
+                    "seller_order_id": str(shared_seller_id),
+                    "timestamp": t0,
+                },
+                {
+                    "id": str(trade_2_id),
+                    "price": "100.50",
+                    "quantity": "6",
+                    "buyer_order_id": str(buyer_2_id),
+                    "seller_order_id": str(shared_seller_id),
+                    "timestamp": t1,
+                },
+            ],
+        }
+        legacy_event_2 = {
+            "schema_version": 1,
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "timestamp": t1,
+            "order_updates": [],
+            "trades": [
+                {
+                    "id": str(trade_1_id),
+                    "price": "100.00",
+                    "quantity": "4",
+                    "buyer_order_id": str(buyer_1_id),
+                    "seller_order_id": str(shared_seller_id),
+                    "timestamp": t0,
+                },
+            ],
+        }
+
+        executed_sql: list[tuple[str, int, bool]] = []
+
+        @sa_event.listens_for(engine.sync_engine, "before_cursor_execute")
+        def _record_sql(
+            conn: Any,
+            cursor: Any,
+            statement: str,
+            parameters: Any,
+            context: Any,
+            executemany: bool,
+        ) -> None:
+            del conn, cursor, context
+            param_count = len(parameters) if executemany else 1
+            executed_sql.append((statement.strip(), param_count, executemany))
+
+        consumer = MarketDataDBConsumer()
+        batch = [legacy_event_1, legacy_event_2]
+        await consumer._persist_batch(batch)
+
+        # Fallback order stubs must execute via executemany strictly before
+        # trades, deduplicating both order_ids and trade_ids within the batch.
+        assert len(executed_sql) == 2
+        stub_stmt, stub_param_count, stub_executemany = executed_sql[0]
+        trade_stmt, trade_param_count, trade_executemany = executed_sql[1]
+        assert "INSERT INTO order_" in stub_stmt
+        assert "ON CONFLICT (id) DO NOTHING" in stub_stmt
+        assert stub_executemany is True
+        assert stub_param_count == 3
+        assert "INSERT INTO trade" in trade_stmt
+        assert "ON CONFLICT (id) DO NOTHING" in trade_stmt
+        assert trade_executemany is True
+        assert trade_param_count == 2
+
+        # Redelivering the same legacy batch must remain idempotent.
+        await consumer._persist_batch(batch)
+
+        async with session_factory() as session:
+            order_rows = (
+                (
+                    await session.execute(
+                        text("SELECT id, side, status, filled_quantity FROM order_")
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            trade_rows = (
+                (await session.execute(text("SELECT id, quantity FROM trade")))
+                .mappings()
+                .all()
+            )
+
+        orders_by_id = {UUID(row["id"]): row for row in order_rows}
+        assert set(orders_by_id) == {buyer_1_id, buyer_2_id, shared_seller_id}
+        assert orders_by_id[buyer_1_id]["side"] == "BUY"
+        assert orders_by_id[buyer_2_id]["side"] == "BUY"
+        assert orders_by_id[shared_seller_id]["side"] == "SELL"
+        for row in orders_by_id.values():
+            assert row["status"] == "PENDING"
+            assert Decimal(str(row["filled_quantity"])) == Decimal(0)
+
+        trades_by_id = {UUID(row["id"]): row for row in trade_rows}
+        assert set(trades_by_id) == {trade_1_id, trade_2_id}
+        assert Decimal(str(trades_by_id[trade_1_id]["quantity"])) == Decimal(4)
+        assert Decimal(str(trades_by_id[trade_2_id]["quantity"])) == Decimal(6)
+    finally:
+        await engine.dispose()
+
+
 def test_schema_sql_includes_trades_stock_time_index():
     """Ensure schema.sql defines the composite (stock_id, trade_time DESC) index."""
     schema_path = (

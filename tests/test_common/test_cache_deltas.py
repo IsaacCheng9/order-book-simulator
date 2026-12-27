@@ -363,6 +363,56 @@ async def test_append_trades_deduplicates_without_full_lrange_scan(
 
 
 @pytest.mark.asyncio
+async def test_append_trades_sequence_number_fast_path_skips_or_appends(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Skip reads/writes when delta_seq >= sequence_number; append if newer."""
+    stock_id = uuid4()
+    await order_book_cache.redis.set(order_book_cache._get_delta_seq_key(stock_id), 5)
+
+    t1 = {"id": str(uuid4()), "price": "100", "quantity": "1"}
+    t2 = {"id": str(uuid4()), "price": "101", "quantity": "2"}
+    t3 = {"id": str(uuid4()), "price": "102", "quantity": "3"}
+
+    original_lindex = order_book_cache.redis.lindex
+    original_lrange = order_book_cache.redis.lrange
+    original_rpush = order_book_cache.redis.rpush
+    calls: list[tuple[str, Any]] = []
+
+    async def spy_lindex(key: str, index: int) -> Any:
+        calls.append(("lindex", (key, index)))
+        return await original_lindex(key, index)  # pyrefly: ignore[not-async]
+
+    async def spy_lrange(key: str, start: int, end: int) -> list[Any]:
+        calls.append(("lrange", (key, start, end)))
+        return await original_lrange(key, start, end)  # pyrefly: ignore[not-async]
+
+    async def spy_rpush(key: str, *values: Any) -> int:
+        calls.append(("rpush", (key, len(values))))
+        return await original_rpush(key, *values)  # pyrefly: ignore[not-async]
+
+    monkeypatch.setattr(order_book_cache.redis, "lindex", spy_lindex)
+    monkeypatch.setattr(order_book_cache.redis, "lrange", spy_lrange)
+    monkeypatch.setattr(order_book_cache.redis, "rpush", spy_rpush)
+
+    # current_seq (5) >= sequence_number (5 and 3): O(1) skip, zero list ops.
+    await order_book_cache.append_trades(stock_id, [t1], sequence_number=5)
+    await order_book_cache.append_trades(stock_id, [t1, t2], sequence_number=3)
+    assert calls == []
+
+    # current_seq (5) < sequence_number (6 and 7): appends proceed normally.
+    await order_book_cache.append_trades(stock_id, [t1], sequence_number=6)
+    await order_book_cache.append_trades(stock_id, [t2, t3], sequence_number=7)
+    op_names = [name for name, _ in calls]
+    assert "rpush" in op_names
+    assert op_names == ["lindex", "rpush", "lrange", "rpush"]
+
+    monkeypatch.undo()
+    stored = await order_book_cache.get_trades(stock_id, limit=10)
+    assert [t["id"] for t in stored] == [t3["id"], t2["id"], t1["id"]]
+
+
+@pytest.mark.asyncio
 async def test_get_deltas_since_with_sequence_uses_tail_slice_not_full_scan(
     monkeypatch: pytest.MonkeyPatch,
 ):
