@@ -28,6 +28,56 @@ async def test_get_all_order_books_uses_scan_iter_instead_of_keys(
     assert set(books.keys()) == {str(stock_a), str(stock_b)}
 
 
+@pytest.mark.asyncio
+async def test_get_all_order_books_uses_mget_instead_of_per_key_get(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Fetch order book snapshots with batched MGET rather than per-key GET."""
+    stock_a = uuid4()
+    stock_b = uuid4()
+    await order_book_cache.set_order_book(stock_a, {"bids": [], "asks": []})
+    await order_book_cache.set_order_book(stock_b, {"bids": [], "asks": []})
+
+    mget_calls: list[list[str]] = []
+    original_mget = order_book_cache.redis.mget
+
+    async def spy_mget(keys: list[str]) -> list[Any]:
+        mget_calls.append(list(keys))
+        return await original_mget(keys)
+
+    async def fail_on_get(key: str) -> Any:
+        raise AssertionError(f"Unexpected per-key GET call: {key}")
+
+    monkeypatch.setattr(order_book_cache.redis, "mget", spy_mget)
+    monkeypatch.setattr(order_book_cache.redis, "get", fail_on_get)
+
+    books = await order_book_cache.get_all_order_books()
+    assert list(books.keys()) == sorted([str(stock_a), str(stock_b)])
+    assert len(mget_calls) == 1
+    assert len(mget_calls[0]) == 2
+
+
+@pytest.mark.asyncio
+async def test_get_active_stock_ids_scans_keys_without_fetching_values(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """List active stock IDs via key scan without calling GET or MGET."""
+    stock_a = uuid4()
+    stock_b = uuid4()
+    await order_book_cache.set_order_book(stock_a, {"bids": [], "asks": []})
+    await order_book_cache.set_order_book(stock_b, {"bids": [], "asks": []})
+    await order_book_cache.redis.set(f"delta_seq:{stock_a}", 1)
+
+    async def fail_on_read(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"Unexpected value read: {args} {kwargs}")
+
+    monkeypatch.setattr(order_book_cache.redis, "get", fail_on_read)
+    monkeypatch.setattr(order_book_cache.redis, "mget", fail_on_read)
+
+    active_ids = await order_book_cache.get_active_stock_ids()
+    assert active_ids == sorted([str(stock_a), str(stock_b)])
+
+
 def test_order_book_cache_reads_redis_url_from_env(
     monkeypatch: pytest.MonkeyPatch,
 ):

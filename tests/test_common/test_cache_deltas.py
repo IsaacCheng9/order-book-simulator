@@ -2,9 +2,11 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
+import orjson
 import pytest
+from redis.asyncio import Redis
 
-from order_book_simulator.common.cache import order_book_cache
+from order_book_simulator.common.cache import OrderBookCache, order_book_cache
 from order_book_simulator.common.models import (
     Delta,
     DeltaType,
@@ -272,3 +274,192 @@ async def test_replace_order_book_and_deltas_writes_atomically(
     stored_deltas = await order_book_cache.get_deltas_since(stock_id, 0)
     assert stored_deltas is not None
     assert [d["sequence_number"] for d in stored_deltas] == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_store_order_book_and_deltas_merges_and_deduplicates_trades(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Write trades atomically with snapshot/deltas and skip on replay in O(1)."""
+    stock_id = uuid4()
+    trade_id = uuid4()
+    snapshot = {"bids": [], "asks": []}
+    deltas = [
+        Delta(
+            sequence_number=1,
+            timestamp=1001.0,
+            delta_type=DeltaType.TRADE,
+            ticker="TEST",
+            side=None,
+            price=Decimal("100.00"),
+            quantity=Decimal(5),
+            trade_id=trade_id,
+        ),
+        _make_delta(2),
+    ]
+    trades = [
+        {
+            "id": str(trade_id),
+            "price": "100.00",
+            "quantity": "5",
+            "buyer_order_id": str(uuid4()),
+            "seller_order_id": str(uuid4()),
+            "stock_id": str(stock_id),
+            "timestamp": "2026-07-26T12:00:00+00:00",
+        }
+    ]
+    transactions = _install_pipeline_spy(monkeypatch)
+
+    async def fail_on_full_scan(key: str, start: int, end: int) -> list[Any]:
+        if key == f"trades:{stock_id}" and start == 0 and end == -1:
+            raise AssertionError("trades list must not be full-scanned")
+        return []
+
+    monkeypatch.setattr(order_book_cache.redis, "lrange", fail_on_full_scan)
+
+    await order_book_cache.store_order_book_and_deltas(
+        stock_id, snapshot, deltas, trades=trades
+    )
+    assert transactions == [["set", "rpush", "ltrim", "rpush", "ltrim", "set"]]
+
+    # Replay of the same operation must skip both deltas and trades via seq watermark.
+    await order_book_cache.store_order_book_and_deltas(
+        stock_id, snapshot, deltas, trades=trades
+    )
+    assert len(transactions) == 1
+    monkeypatch.undo()
+    stored_trades = await order_book_cache.get_trades(stock_id, limit=10)
+    assert [t["id"] for t in stored_trades] == [str(trade_id)]
+
+
+@pytest.mark.asyncio
+async def test_append_trades_deduplicates_without_full_lrange_scan(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Standalone append_trades checks only the tail instead of LRANGE 0 -1."""
+    stock_id = uuid4()
+    t1 = {"id": str(uuid4()), "price": "100", "quantity": "1"}
+    t2 = {"id": str(uuid4()), "price": "101", "quantity": "2"}
+    original_lrange = order_book_cache.redis.lrange
+    lrange_calls: list[tuple[str, int, int]] = []
+
+    async def spy_lrange(key: str, start: int, end: int) -> list[Any]:
+        lrange_calls.append((key, start, end))
+        assert not (start == 0 and end == -1), "append_trades must not scan 0 -1"
+        return await original_lrange(key, start, end)  # pyrefly: ignore[not-async]
+
+    monkeypatch.setattr(order_book_cache.redis, "lrange", spy_lrange)
+
+    await order_book_cache.append_trades(stock_id, [t1])
+    await order_book_cache.append_trades(stock_id, [t1])  # Duplicate via LINDEX -1.
+    await order_book_cache.append_trades(stock_id, [t1, t2])  # Partial overlap tail.
+    await order_book_cache.append_trades(stock_id, [t1, t2])  # Duplicate batch.
+
+    # Only bounded tail ranges (never 0 -1) were used.
+    assert all(start < 0 for _, start, _ in lrange_calls)
+    monkeypatch.undo()
+    stored = await order_book_cache.get_trades(stock_id, limit=10)
+    assert [t["id"] for t in stored] == [t2["id"], t1["id"]]
+
+
+@pytest.mark.asyncio
+async def test_get_deltas_since_with_sequence_uses_tail_slice_not_full_scan(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Fetch only the needed tail window rather than LRANGE 0 -1."""
+    stock_id = uuid4()
+    deltas = [_make_delta(seq) for seq in range(1, 51)]
+    await order_book_cache.store_deltas(stock_id, deltas)
+
+    lrange_calls: list[tuple[str, int, int]] = []
+    original_lrange = order_book_cache.redis.lrange
+
+    async def spy_lrange(key: str, start: int, end: int) -> list[Any]:
+        lrange_calls.append((key, start, end))
+        return await original_lrange(key, start, end)  # pyrefly: ignore[not-async]
+
+    monkeypatch.setattr(order_book_cache.redis, "lrange", spy_lrange)
+
+    # Up-to-date client: O(1) LINDEX/LLEN/GET only, zero LRANGE calls.
+    up_to_date, seq = await order_book_cache.get_deltas_since_with_sequence(
+        stock_id, 50
+    )
+    assert up_to_date == []
+    assert seq == 50
+    assert lrange_calls == []
+
+    # Client 3 deltas behind: bounded tail LRANGE(-4, -1), never LRANGE(0, -1).
+    tail, seq = await order_book_cache.get_deltas_since_with_sequence(stock_id, 47)
+    assert seq == 50
+    assert tail is not None
+    assert [d["sequence_number"] for d in tail] == [48, 49, 50]
+    assert lrange_calls == [(f"deltas:{stock_id}", -4, -1)]
+
+
+@pytest.mark.asyncio
+async def test_get_deltas_since_with_sequence_falls_back_safely_on_sequence_dups():
+    """Fall back to full scan if duplicate sequences make tail slice insufficient."""
+    stock_id = uuid4()
+    deltas_key = order_book_cache._get_deltas_key(stock_id)
+    seq_key = order_book_cache._get_delta_seq_key(stock_id)
+    # Construct a list with duplicate seq=4 entries so needed=(5-3+1)=3 tail
+    # elements are [4, 4, 5] and cannot prove all seq>3 entries without fallback.
+    raw_entries = [
+        orjson.dumps(_make_delta(seq).to_dict()) for seq in (1, 2, 3, 4, 4, 4, 5)
+    ]
+    await order_book_cache.redis.rpush(deltas_key, *raw_entries)  # pyrefly: ignore[not-async]
+    await order_book_cache.redis.set(seq_key, 5)
+
+    result, seq = await order_book_cache.get_deltas_since_with_sequence(stock_id, 3)
+    assert seq == 5
+    assert result is not None
+    assert [d["sequence_number"] for d in result] == [4, 4, 4, 5]
+
+
+@pytest.mark.asyncio
+async def test_store_and_get_deltas_invoke_lua_scripts_on_real_redis_subclass():
+    """Use single-round-trip Lua eval when the client is a real Redis instance."""
+
+    class _FakeRealRedis(Redis):
+        def __init__(self) -> None:
+            self.eval_calls: list[tuple[Any, ...]] = []
+
+        async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+            self.eval_calls.append((script, numkeys, keys_and_args))
+            if numkeys == 4:
+                return 2
+            d1 = orjson.dumps(_make_delta(1).to_dict())
+            d2 = orjson.dumps(_make_delta(2).to_dict())
+            return [2, 2, d1, d2, [d1, d2]]
+
+    fake_redis = _FakeRealRedis()
+    cache = OrderBookCache()
+    cache.redis = fake_redis
+    stock_id = uuid4()
+    trade_id = uuid4()
+    deltas = [
+        Delta(
+            sequence_number=1,
+            timestamp=1001.0,
+            delta_type=DeltaType.TRADE,
+            ticker="TEST",
+            side=None,
+            price=Decimal("100.00"),
+            quantity=Decimal(5),
+            trade_id=trade_id,
+        ),
+        _make_delta(2),
+    ]
+    trades = [{"id": str(trade_id), "price": "100.00", "quantity": "5"}]
+
+    await cache.store_order_book_and_deltas(
+        stock_id, {"bids": [], "asks": []}, deltas, trades=trades
+    )
+    fetched, current_seq = await cache.get_deltas_since_with_sequence(stock_id, 1)
+
+    assert len(fake_redis.eval_calls) == 2
+    assert fake_redis.eval_calls[0][1] == 4
+    assert fake_redis.eval_calls[1][1] == 2
+    assert current_seq == 2
+    assert fetched is not None
+    assert [d["sequence_number"] for d in fetched] == [2]

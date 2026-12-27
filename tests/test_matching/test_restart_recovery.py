@@ -286,7 +286,6 @@ async def _wipe_redis_keys(stock_ids: list[UUID]) -> None:
     "crash_point",
     [
         "after_store_order_book_and_deltas",
-        "after_append_trades",
         "after_kafka_publish",
         "before_commit",
     ],
@@ -342,9 +341,8 @@ async def test_crash_and_restart_matches_uninterrupted_run(
     crash_consumer = OrderConsumer(matching_engine=crash_engine)
 
     # Inject the failure on the crossing buy order (5th order overall, offset 4).
-    aapl_calls = {"store_order_book_and_deltas": 0, "append_trades": 0}
+    aapl_calls = {"store_order_book_and_deltas": 0}
     original_store_book_and_deltas = order_book_cache.store_order_book_and_deltas
-    original_append_trades = order_book_cache.append_trades
     original_record_analytics = crash_analytics.record_state_from_order_book
 
     async def failing_store_book_and_deltas(
@@ -362,24 +360,12 @@ async def test_crash_and_restart_matches_uninterrupted_run(
             ):
                 raise RuntimeError("injected crash after store_order_book_and_deltas")
 
-    async def failing_append_trades(stock_id: UUID, trades: list[dict]) -> None:
-        await original_append_trades(stock_id, trades)
-        if stock_id == aapl_id:
-            aapl_calls["append_trades"] += 1
-            if (
-                crash_point == "after_append_trades"
-                and aapl_calls["append_trades"] == 1
-            ):
-                raise RuntimeError("injected crash after append_trades")
-
     if crash_point == "after_store_order_book_and_deltas":
         monkeypatch.setattr(
             order_book_cache,
             "store_order_book_and_deltas",
             failing_store_book_and_deltas,
         )
-    elif crash_point == "after_append_trades":
-        monkeypatch.setattr(order_book_cache, "append_trades", failing_append_trades)
     elif crash_point == "after_kafka_publish":
         publish_count = {"n": 0}
 
@@ -415,7 +401,6 @@ async def test_crash_and_restart_matches_uninterrupted_run(
         "store_order_book_and_deltas",
         original_store_book_and_deltas,
     )
-    monkeypatch.setattr(order_book_cache, "append_trades", original_append_trades)
 
     recovered_producer = AsyncMock()
     recovered_analytics = MarketDataAnalytics(order_book_cache.redis)
@@ -1402,10 +1387,11 @@ async def test_rebalance_during_cache_sync_retries_without_dict_mutation_error(
         snapshot: dict[str, Any],
         deltas: list[Any],
         current_sequence: int,
+        **kwargs: Any,
     ) -> None:
         nonlocal replace_calls, rebalanced
         replace_calls += 1
-        await original_replace(stock_id, snapshot, deltas, current_sequence)
+        await original_replace(stock_id, snapshot, deltas, current_sequence, **kwargs)
         if not rebalanced:
             rebalanced = True
             assert consumer is not None
@@ -1718,10 +1704,11 @@ async def test_revocation_during_cache_sync_does_not_overwrite_new_owner_redis_s
         snapshot: dict[str, Any],
         deltas: list[Any],
         current_sequence: int,
+        **kwargs: Any,
     ) -> None:
         nonlocal revoked
         consumer1_replaced_stocks.append(stock_id)
-        await original_replace(stock_id, snapshot, deltas, current_sequence)
+        await original_replace(stock_id, snapshot, deltas, current_sequence, **kwargs)
         if not revoked:
             revoked = True
             # Revoke both partitions, hand tp1 (MSFT) to consumer 2, and
@@ -1942,3 +1929,104 @@ async def test_truncated_orders_log_fails_before_cold_start_baseline_commit(
 
     assert commit_calls == []
     assert cluster.committed_offset == committed_offset
+
+
+@pytest.mark.asyncio
+async def test_empty_redis_restart_restores_recent_trades_and_analytics_depth(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Restore bounded recent trades and analytics depth after an empty-Redis restart."""
+    aapl_id = uuid4()
+    msft_id = uuid4()
+    stock_ids = [aapl_id, msft_id]
+    payloads = _build_order_log(aapl_id, msft_id)
+
+    monkeypatch.setattr(
+        order_consumer_module,
+        "AIOKafkaConsumer",
+        ReplayableKafkaConsumer,
+    )
+
+    cluster = InMemoryKafkaCluster()
+    for payload in payloads:
+        cluster.append(payload)
+    ReplayableKafkaConsumer.cluster = cluster
+
+    # Run all 7 messages (including AAPL fills at offset 4) and commit them.
+    ReplayableKafkaConsumer.stop_at_offset = None
+    first_analytics = MarketDataAnalytics(order_book_cache.redis)
+    first_engine = MatchingEngine(AsyncMock(), first_analytics)
+    await OrderConsumer(matching_engine=first_engine).start()
+    assert cluster.committed_offset == len(payloads)
+
+    expected_aapl_trades = await order_book_cache.get_trades(aapl_id, limit=100)
+    expected_aapl_depth = await first_analytics.get_market_depth(aapl_id)
+    expected_msft_depth = await first_analytics.get_market_depth(msft_id)
+    assert len(expected_aapl_trades) == 2
+
+    # Wipe Redis completely (simulating Redis restart with no persistence).
+    await _wipe_redis_keys(stock_ids)
+    assert await order_book_cache.get_trades(aapl_id, limit=100) == []
+    assert await first_analytics.get_market_depth(aapl_id) == {}
+    assert await first_analytics.get_market_depth(msft_id) == {}
+
+    # Restart with a fresh engine and zero new live orders; replay restores all.
+    recovered_analytics = MarketDataAnalytics(order_book_cache.redis)
+    recovered_engine = MatchingEngine(AsyncMock(), recovered_analytics)
+    await OrderConsumer(matching_engine=recovered_engine).start()
+
+    restored_aapl_trades = await order_book_cache.get_trades(aapl_id, limit=100)
+    assert restored_aapl_trades == expected_aapl_trades
+    assert await recovered_analytics.get_market_depth(aapl_id) == expected_aapl_depth
+    assert await recovered_analytics.get_market_depth(msft_id) == expected_msft_depth
+
+
+@pytest.mark.asyncio
+async def test_sync_state_to_cache_revocation_fences_analytics_and_multicast(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Stop immediately on revocation before analytics write or multicast seed."""
+    stock_a = uuid4()
+    stock_b = uuid4()
+    analytics = MarketDataAnalytics(order_book_cache.redis)
+    mock_multicast = MagicMock(spec=MulticastPublisher)
+    engine = MatchingEngine(
+        AsyncMock(),
+        analytics,
+        multicast_publisher=cast(MulticastPublisher, mock_multicast),
+    )
+
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    for stock_id, ticker in ((stock_a, "AAPL"), (stock_b, "MSFT")):
+        await engine.process_order(
+            {
+                "id": str(uuid4()),
+                "stock_id": str(stock_id),
+                "ticker": ticker,
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": "100.00",
+                "quantity": "10",
+                "gateway_received_at": base.isoformat(),
+            },
+            publish=False,
+        )
+
+    still_owned = True
+    analytics_stocks: list[UUID] = []
+    original_record = analytics.record_state_from_order_book
+
+    async def revoking_record(*args: Any, **kwargs: Any) -> None:
+        nonlocal still_owned
+        analytics_stocks.append(kwargs["stock_id"])
+        await original_record(*args, **kwargs)
+        # Revoke right after analytics finishes for stock_a, before seed_sequence.
+        still_owned = False
+
+    monkeypatch.setattr(analytics, "record_state_from_order_book", revoking_record)
+
+    await engine.sync_state_to_cache(should_continue=lambda: still_owned)
+
+    assert analytics_stocks == [stock_a]
+    mock_multicast.seed_sequence.assert_not_called()
+    assert await order_book_cache.get_order_book(stock_b) is None

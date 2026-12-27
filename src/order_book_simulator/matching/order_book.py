@@ -1,4 +1,4 @@
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -29,6 +29,7 @@ from order_book_simulator.matching.delta_buffer import DeltaBuffer
 FILL_ID_NAMESPACE = UUID("6f1e9c2a-8b4d-4f10-a91e-3c7d5e2b4a01")
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 DEFAULT_MAX_RECENT_ORDER_IDS = 100_000
+DEFAULT_MAX_TRADE_HISTORY = 1_000
 
 
 def _coerce_uuid(value: UUID | str) -> UUID:
@@ -87,6 +88,7 @@ class OrderBook:
         stock_id: UUID,
         ticker: str,
         max_recent_order_ids: int = DEFAULT_MAX_RECENT_ORDER_IDS,
+        max_trade_history: int = DEFAULT_MAX_TRADE_HISTORY,
     ):
         self.stock_id: UUID = stock_id
         self.ticker: str = ticker
@@ -102,6 +104,7 @@ class OrderBook:
             max_recent=max_recent_order_ids,
         )
         self.delta_buffer: DeltaBuffer = DeltaBuffer()
+        self.recent_trades: deque[dict[str, Any]] = deque(maxlen=max_trade_history)
         self._last_deltas: list[Delta] = []
         self._last_order_updates: list[dict[str, Any]] = []
 
@@ -515,18 +518,31 @@ class OrderBook:
         )
 
         trade_timestamp = created_at.isoformat()
-        return [
-            {
-                "id": fill.id,
-                "price": fill.price,
-                "quantity": fill.quantity,
-                "buyer_order_id": fill.buyer_order_id,
-                "seller_order_id": fill.seller_order_id,
-                "stock_id": self.stock_id,
-                "timestamp": trade_timestamp,
-            }
-            for fill in fills
-        ]
+        formatted_trades: list[dict[str, Any]] = []
+        for fill in fills:
+            formatted_trades.append(
+                {
+                    "id": fill.id,
+                    "price": fill.price,
+                    "quantity": fill.quantity,
+                    "buyer_order_id": fill.buyer_order_id,
+                    "seller_order_id": fill.seller_order_id,
+                    "stock_id": self.stock_id,
+                    "timestamp": trade_timestamp,
+                }
+            )
+            self.recent_trades.append(
+                {
+                    "id": str(fill.id),
+                    "price": str(fill.price),
+                    "quantity": str(fill.quantity),
+                    "buyer_order_id": str(fill.buyer_order_id),
+                    "seller_order_id": str(fill.seller_order_id),
+                    "stock_id": str(self.stock_id),
+                    "timestamp": trade_timestamp,
+                }
+            )
+        return formatted_trades
 
     def cancel_order(
         self,

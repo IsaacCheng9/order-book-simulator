@@ -171,6 +171,28 @@ class MatchingEngine:
                         delta.ticker, delta.sequence_number
                     )
 
+    @staticmethod
+    def _serialise_trades(
+        trades: list[dict[str, Any]],
+        resolved_time: datetime,
+    ) -> list[dict[str, Any]]:
+        """Normalise trade fields to JSON-ready strings once for Kafka/Redis."""
+        timestamp_iso = resolved_time.isoformat()
+        serialised: list[dict[str, Any]] = []
+        for trade in trades:
+            normalised = dict(trade)
+            if "id" in normalised:
+                normalised["id"] = str(normalised["id"])
+            if "timestamp" not in normalised:
+                normalised["timestamp"] = timestamp_iso
+            normalised["price"] = str(normalised["price"])
+            normalised["quantity"] = str(normalised["quantity"])
+            normalised["buyer_order_id"] = str(normalised["buyer_order_id"])
+            normalised["seller_order_id"] = str(normalised["seller_order_id"])
+            normalised["stock_id"] = str(normalised["stock_id"])
+            serialised.append(normalised)
+        return serialised
+
     async def _publish_market_data(
         self,
         stock_id: UUID,
@@ -179,6 +201,8 @@ class MatchingEngine:
         trades: list[dict[str, Any]],
         order_updates: list[dict[str, Any]] | None = None,
         event_time: datetime | None = None,
+        *,
+        trades_serialised: bool = False,
     ) -> None:
         """
         Publishes market data updates for a stock.
@@ -191,21 +215,15 @@ class MatchingEngine:
             order_updates: Canonical order state updates produced by the
                 matching step.
             event_time: Deterministic UTC event timestamp.
+            trades_serialised: True when ``trades`` has already been normalised
+                to string fields for Redis/Kafka publishing.
         """
         resolved_time = event_time if event_time is not None else datetime.now(UTC)
-        # Serialise trades for Kafka and Redis.
-        if trades:
-            for trade in trades:
-                if "id" in trade:
-                    trade["id"] = str(trade["id"])
-                if "timestamp" not in trade:
-                    trade["timestamp"] = resolved_time.isoformat()
-                trade["price"] = str(trade["price"])
-                trade["quantity"] = str(trade["quantity"])
-                trade["buyer_order_id"] = str(trade["buyer_order_id"])
-                trade["seller_order_id"] = str(trade["seller_order_id"])
-                trade["stock_id"] = str(trade["stock_id"])
-            await order_book_cache.append_trades(stock_id, trades)
+        serialised_trades = (
+            trades
+            if trades_serialised or not trades
+            else self._serialise_trades(trades, resolved_time)
+        )
 
         payloads = _build_market_data_payloads(
             stock_id=stock_id,
@@ -213,7 +231,7 @@ class MatchingEngine:
             timestamp=resolved_time.isoformat(),
             sequence_number=order_book.delta_buffer.current_sequence,
             order_updates=order_updates if order_updates is not None else [],
-            trades=trades,
+            trades=serialised_trades,
         )
         for encoded_payload in payloads:
             await self.producer.send_and_wait("market-data", encoded_payload)
@@ -222,9 +240,15 @@ class MatchingEngine:
         # incrementally maintained bid/ask depths.
         await self.analytics.record_state_from_order_book(
             stock_id=stock_id,
-            last_trade_price=Decimal(trades[-1]["price"]) if trades else None,
-            last_trade_quantity=Decimal(trades[-1]["quantity"]) if trades else None,
-            trades=trades,
+            last_trade_price=(
+                Decimal(serialised_trades[-1]["price"]) if serialised_trades else None
+            ),
+            last_trade_quantity=(
+                Decimal(serialised_trades[-1]["quantity"])
+                if serialised_trades
+                else None
+            ),
+            trades=serialised_trades,
             sequence_number=order_book.delta_buffer.current_sequence,
             best_bid=order_book.best_bid,
             best_ask=order_book.best_ask,
@@ -246,17 +270,29 @@ class MatchingEngine:
             return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
         return datetime.now(UTC)
 
+    def _is_book_owned(
+        self,
+        stock_id: UUID,
+        order_book: OrderBook,
+        should_continue: Callable[[], bool] | None,
+    ) -> bool:
+        """Return True while the partition and order_book remain owned."""
+        return (should_continue is None or should_continue()) and self.order_books.get(
+            stock_id
+        ) is order_book
+
     async def sync_state_to_cache(
         self,
         should_continue: Callable[[], bool] | None = None,
     ) -> None:
-        """Sync rebuilt in-memory order books and delta buffers to Redis.
+        """Sync rebuilt order books, deltas, trades, and depth to Redis.
 
         Called after each committed-offset Kafka replay (on startup and after
         rebalances) so Redis holds the current snapshot, bounded delta history,
-        and sequence watermark for every recovered stock, even if Redis started
-        empty. When a multicast publisher is configured, also seeds recovered
-        per-symbol sequence numbers.
+        bounded recent trades, sequence watermark, and latest analytics depth
+        snapshot for every recovered stock, even if Redis started empty. When a
+        multicast publisher is configured, also seeds recovered per-symbol
+        sequence numbers.
 
         Args:
             should_continue: Optional callback checked before each Redis write
@@ -264,20 +300,39 @@ class MatchingEngine:
                 revocation.
         """
         for stock_id, order_book in list(self.order_books.items()):
-            if (
-                should_continue is not None and not should_continue()
-            ) or self.order_books.get(stock_id) is not order_book:
+            if not self._is_book_owned(stock_id, order_book, should_continue):
                 break
             current_sequence = order_book.delta_buffer.current_sequence
+            recent_trades = list(order_book.recent_trades)
             await order_book_cache.replace_order_book_and_deltas(
                 stock_id,
                 order_book.get_full_snapshot(),
                 order_book.delta_buffer.get_recent_deltas(),
                 current_sequence,
+                trades=recent_trades,
             )
-            if (
-                should_continue is not None and not should_continue()
-            ) or self.order_books.get(stock_id) is not order_book:
+            if not self._is_book_owned(stock_id, order_book, should_continue):
+                break
+            if current_sequence > 0:
+                last_trade = recent_trades[-1] if recent_trades else None
+                await self.analytics.record_state_from_order_book(
+                    stock_id=stock_id,
+                    last_trade_price=(
+                        Decimal(last_trade["price"]) if last_trade is not None else None
+                    ),
+                    last_trade_quantity=(
+                        Decimal(last_trade["quantity"])
+                        if last_trade is not None
+                        else None
+                    ),
+                    trades=[],
+                    sequence_number=current_sequence,
+                    best_bid=order_book.best_bid,
+                    best_ask=order_book.best_ask,
+                    bid_depth=order_book.total_bid_depth,
+                    ask_depth=order_book.total_ask_depth,
+                )
+            if not self._is_book_owned(stock_id, order_book, should_continue):
                 break
             if self.multicast_publisher is not None and current_sequence > 0:
                 self.multicast_publisher.seed_sequence(
@@ -393,11 +448,13 @@ class MatchingEngine:
         deltas = order_book.last_deltas
         snapshot = order_book.get_full_snapshot()
         encoded_deltas = [orjson.dumps(delta.to_dict()) for delta in deltas]
+        serialised_trades = self._serialise_trades(trades, event_time) if trades else []
         await order_book_cache.store_order_book_and_deltas(
             stock_id,
             snapshot,
             deltas,
             encoded_deltas=encoded_deltas,
+            trades=serialised_trades or None,
         )
         if deltas:
             await order_book_cache.publish_deltas(
@@ -412,7 +469,8 @@ class MatchingEngine:
             stock_id,
             ticker,
             order_book,
-            trades or [],
+            serialised_trades,
             order_updates=order_book.last_order_updates,
             event_time=event_time,
+            trades_serialised=True,
         )
