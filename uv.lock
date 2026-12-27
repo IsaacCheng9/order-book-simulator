@@ -706,7 +706,7 @@ wheels = [
 
 [[package]]
 name = "order-book-simulator"
-version = "0.32.2"
+version = "0.32.3"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
