@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
@@ -7,6 +8,7 @@ from typing import Any
 import orjson
 from fastapi import WebSocket, WebSocketDisconnect
 from redis.asyncio import Redis
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import RedisError
 
 from order_book_simulator.gateway.app_state import app_state
@@ -441,6 +443,7 @@ async def redis_pubsub_delta_subscriber(
     redis_url: str,
     reconnect_delay: float = 0.5,
     max_reconnect_delay: float = 10.0,
+    subscribe_ack_timeout: float = 5.0,
 ) -> None:
     """
     Supervised background task that subscribes to Redis Pub/Sub for delta
@@ -453,6 +456,9 @@ async def redis_pubsub_delta_subscriber(
         redis_url: The Redis connection URL.
         reconnect_delay: Initial delay in seconds before reconnecting.
         max_reconnect_delay: Upper bound in seconds for reconnect backoff.
+        subscribe_ack_timeout: Maximum seconds to wait for Redis to
+            acknowledge ``psubscribe`` before treating the connection as
+            failed and reconnecting.
     """
     delay = reconnect_delay
     had_outage = False
@@ -466,9 +472,32 @@ async def redis_pubsub_delta_subscriber(
             pubsub = redis.pubsub()
             await pubsub.psubscribe("ws:deltas:*")
             subscribed = True
+
+            # Wait for the Redis server's psubscribe acknowledgement before
+            # marking fan-out healthy or disconnecting outage clients.
+            ack_deadline = time.monotonic() + subscribe_ack_timeout
+            while True:
+                remaining = ack_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RedisConnectionError(
+                        "Timed out waiting for Redis psubscribe acknowledgement"
+                    )
+                ack_message = await pubsub.get_message(
+                    ignore_subscribe_messages=False,
+                    timeout=min(1.0, remaining),
+                )
+                if ack_message is None:
+                    continue
+                msg_type = ack_message.get("type")
+                if isinstance(msg_type, bytes):
+                    msg_type = msg_type.decode("utf-8", errors="ignore")
+                if msg_type == "psubscribe":
+                    break
+
             if had_outage:
                 # Disconnect any client that subscribed while Pub/Sub was down
-                # so it reconnects and re-bootstraps against the live stream.
+                # or before the server acknowledged re-subscription so it
+                # reconnects and re-bootstraps against the live stream.
                 ws_manager.disconnect_all_background(
                     code=STREAM_INTERRUPTED_CLOSE_CODE,
                     reason=STREAM_INTERRUPTED_CLOSE_REASON,

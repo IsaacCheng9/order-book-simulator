@@ -271,12 +271,21 @@ async def test_redis_pubsub_subscriber_reconnects_and_updates_health(monkeypatch
     class FakePubSub:
         def __init__(self, should_fail: bool) -> None:
             self.should_fail = should_fail
+            self.acked = False
 
         async def psubscribe(self, pattern: str) -> None:
             if self.should_fail:
                 raise RedisConnectionError("redis down")
 
         async def get_message(self, **kwargs):
+            if not self.acked:
+                self.acked = True
+                return {
+                    "type": "psubscribe",
+                    "pattern": b"ws:deltas:*",
+                    "channel": b"ws:deltas:*",
+                    "data": 1,
+                }
             recovered.set()
             await asyncio.sleep(10)
 
@@ -328,6 +337,12 @@ async def test_redis_pubsub_subscriber_survives_malformed_json_message(monkeypat
         valid_delivered.set()
 
     messages = [
+        {
+            "type": "psubscribe",
+            "pattern": b"ws:deltas:*",
+            "channel": b"ws:deltas:*",
+            "data": 1,
+        },
         {"type": "pmessage", "channel": b"ws:deltas:AAPL", "data": b"not-json{{{"},
         {
             "type": "pmessage",
@@ -443,6 +458,7 @@ async def test_redis_pubsub_drop_disconnects_connected_clients_with_1011(
     class FakePubSub:
         def __init__(self, attempt: int) -> None:
             self.attempt = attempt
+            self.acked = False
             self.sent_initial = False
 
         async def psubscribe(self, pattern: str) -> None:
@@ -452,6 +468,14 @@ async def test_redis_pubsub_drop_disconnects_connected_clients_with_1011(
                 isolated_manager.subscribe(ws_mid_outage, "AAPL")
 
         async def get_message(self, **kwargs):
+            if not self.acked:
+                self.acked = True
+                return {
+                    "type": "psubscribe",
+                    "pattern": b"ws:deltas:*",
+                    "channel": b"ws:deltas:*",
+                    "data": 1,
+                }
             if self.attempt == 1:
                 if not self.sent_initial:
                     self.sent_initial = True
@@ -549,11 +573,20 @@ async def test_redis_pubsub_recovery_not_blocked_by_stalled_ws_close(monkeypatch
     class FakePubSub:
         def __init__(self, attempt: int) -> None:
             self.attempt = attempt
+            self.acked = False
 
         async def psubscribe(self, pattern: str) -> None:
             return None
 
         async def get_message(self, **kwargs):
+            if not self.acked:
+                self.acked = True
+                return {
+                    "type": "psubscribe",
+                    "pattern": b"ws:deltas:*",
+                    "channel": b"ws:deltas:*",
+                    "data": 1,
+                }
             if self.attempt == 1:
                 raise RedisConnectionError("redis dropped")
             recovered.set()
@@ -626,10 +659,21 @@ async def test_redis_pubsub_unexpected_error_disconnects_clients_with_1011(
     isolated_manager.subscribe(ws, "AAPL")
 
     class FakePubSub:
+        def __init__(self) -> None:
+            self.acked = False
+
         async def psubscribe(self, pattern: str) -> None:
             return None
 
         async def get_message(self, **kwargs):
+            if not self.acked:
+                self.acked = True
+                return {
+                    "type": "psubscribe",
+                    "pattern": b"ws:deltas:*",
+                    "channel": b"ws:deltas:*",
+                    "data": 1,
+                }
             raise RuntimeError("unexpected subscriber crash")
 
         async def punsubscribe(self, pattern: str) -> None:
@@ -666,3 +710,177 @@ async def test_redis_pubsub_unexpected_error_disconnects_clients_with_1011(
         )
     finally:
         await isolated_manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_redis_pubsub_waits_for_psubscribe_ack_before_healthy_and_close(
+    monkeypatch,
+):
+    """Hold health False and close post-psubscribe clients only after ack."""
+    attempts = 0
+    reconnect_psubscribe_sent = asyncio.Event()
+    release_reconnect_ack = asyncio.Event()
+    late_client_closed = asyncio.Event()
+    recovered = asyncio.Event()
+    isolated_manager = WebSocketConnectionManager()
+    monkeypatch.setattr(ws_manager_module, "ws_manager", isolated_manager)
+
+    ws_late = _mock_ws()
+
+    async def close_late(*, code: int, reason: str) -> None:
+        late_client_closed.set()
+
+    ws_late.close = AsyncMock(side_effect=close_late)
+
+    class FakePubSub:
+        def __init__(self, attempt: int) -> None:
+            self.attempt = attempt
+            self.acked = False
+
+        async def psubscribe(self, pattern: str) -> None:
+            if self.attempt == 2:
+                reconnect_psubscribe_sent.set()
+
+        async def get_message(self, **kwargs):
+            if not self.acked:
+                if self.attempt == 2:
+                    await release_reconnect_ack.wait()
+                self.acked = True
+                return {
+                    "type": "psubscribe",
+                    "pattern": b"ws:deltas:*",
+                    "channel": b"ws:deltas:*",
+                    "data": 1,
+                }
+            if self.attempt == 1:
+                raise RedisConnectionError("redis dropped")
+            recovered.set()
+            await asyncio.sleep(10)
+
+        async def punsubscribe(self, pattern: str) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    class FakeRedisClient:
+        def __init__(self, attempt: int) -> None:
+            self._pubsub = FakePubSub(attempt)
+
+        def pubsub(self):
+            return self._pubsub
+
+        async def aclose(self) -> None:
+            return None
+
+    def fake_from_url(url: str):
+        nonlocal attempts
+        attempts += 1
+        return FakeRedisClient(attempts)
+
+    monkeypatch.setattr(ws_manager_module.Redis, "from_url", fake_from_url)
+    app_state.redis_pubsub_healthy = False
+    app_state.redis_pubsub_error = None
+
+    task = asyncio.create_task(
+        redis_pubsub_delta_subscriber("redis://localhost:6379/0", reconnect_delay=0.01)
+    )
+    try:
+        # Wait until reconnect has sent psubscribe() but server ack is pending.
+        await asyncio.wait_for(reconnect_psubscribe_sent.wait(), timeout=1.0)
+        isolated_manager.subscribe(ws_late, "AAPL")
+        await asyncio.sleep(0.02)
+
+        assert app_state.redis_pubsub_healthy is False
+        assert isolated_manager.get_connection_count("AAPL") == 1
+        ws_late.close.assert_not_awaited()
+
+        # Release the psubscribe ack; health flips True and late client closes.
+        release_reconnect_ack.set()
+        await asyncio.wait_for(recovered.wait(), timeout=1.0)
+        await asyncio.wait_for(late_client_closed.wait(), timeout=1.0)
+
+        assert app_state.redis_pubsub_healthy is True
+        assert app_state.redis_pubsub_error is None
+        assert isolated_manager.get_connection_count("AAPL") == 0
+        ws_late.close.assert_awaited_once_with(
+            code=STREAM_INTERRUPTED_CLOSE_CODE,
+            reason=STREAM_INTERRUPTED_CLOSE_REASON,
+        )
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await isolated_manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_redis_pubsub_reconnects_when_psubscribe_ack_times_out(monkeypatch):
+    """Reconnect if Redis fails to acknowledge psubscribe before the timeout."""
+    attempts = 0
+    recovered = asyncio.Event()
+
+    class FakePubSub:
+        def __init__(self, attempt: int) -> None:
+            self.attempt = attempt
+            self.acked = False
+
+        async def psubscribe(self, pattern: str) -> None:
+            return None
+
+        async def get_message(self, **kwargs):
+            if self.attempt == 1:
+                await asyncio.sleep(min(kwargs.get("timeout", 0.01), 0.01))
+                return None
+            if not self.acked:
+                self.acked = True
+                return {
+                    "type": b"psubscribe",
+                    "pattern": b"ws:deltas:*",
+                    "channel": b"ws:deltas:*",
+                    "data": 1,
+                }
+            recovered.set()
+            await asyncio.sleep(10)
+
+        async def punsubscribe(self, pattern: str) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    class FakeRedisClient:
+        def __init__(self, attempt: int) -> None:
+            self._pubsub = FakePubSub(attempt)
+
+        def pubsub(self):
+            return self._pubsub
+
+        async def aclose(self) -> None:
+            return None
+
+    def fake_from_url(url: str):
+        nonlocal attempts
+        attempts += 1
+        return FakeRedisClient(attempts)
+
+    monkeypatch.setattr(ws_manager_module.Redis, "from_url", fake_from_url)
+    app_state.redis_pubsub_healthy = False
+    app_state.redis_pubsub_error = None
+
+    task = asyncio.create_task(
+        redis_pubsub_delta_subscriber(
+            "redis://localhost:6379/0",
+            reconnect_delay=0.01,
+            subscribe_ack_timeout=0.05,
+        )
+    )
+    try:
+        await asyncio.wait_for(recovered.wait(), timeout=1.0)
+        assert attempts == 2
+        assert app_state.redis_pubsub_healthy is True
+        assert app_state.redis_pubsub_error is None
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task

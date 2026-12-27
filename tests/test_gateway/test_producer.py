@@ -191,3 +191,95 @@ async def test_check_health_coalesces_concurrent_cached_probes():
 
     assert results == [True] * 20
     assert mock_kafka.client.fetch_all_metadata.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_check_health_cache_invalidated_on_stop_and_start(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Invalidate cached health across stop() and start() within TTL."""
+    monkeypatch.setattr(producer_module.time, "monotonic", lambda: 100.0)
+
+    def _make_kafka_mock(*, healthy: bool = True) -> MagicMock:
+        mock_kafka = MagicMock()
+        mock_kafka.start = AsyncMock()
+        mock_kafka.stop = AsyncMock()
+        mock_kafka.client = MagicMock()
+        if healthy:
+            mock_kafka.client.fetch_all_metadata = AsyncMock(return_value=object())
+        else:
+            mock_kafka.client.fetch_all_metadata = AsyncMock(
+                side_effect=KafkaConnectionError("broker unreachable")
+            )
+        return mock_kafka
+
+    kafka_instances = [
+        _make_kafka_mock(healthy=True),
+        _make_kafka_mock(healthy=True),
+        _make_kafka_mock(healthy=False),
+    ]
+    created_iter = iter(kafka_instances)
+    monkeypatch.setattr(
+        producer_module,
+        "AIOKafkaProducer",
+        lambda **kwargs: next(created_iter),
+    )
+
+    order_producer = OrderProducer(health_cache_ttl=5.0)
+    await order_producer.start()
+    assert await order_producer.check_health(use_cache=True) is True
+    assert kafka_instances[0].client.fetch_all_metadata.await_count == 1
+
+    # Stopping clears the cache and makes check_health return False.
+    await order_producer.stop()
+    assert order_producer._last_health_result is None
+    assert order_producer._last_health_checked_at is None
+    assert await order_producer.check_health(use_cache=True) is False
+
+    # Restarting within TTL must probe the replacement producer rather than
+    # reusing any stale cached result.
+    await order_producer.start()
+    assert await order_producer.check_health(use_cache=True) is True
+    assert kafka_instances[1].client.fetch_all_metadata.await_count == 1
+
+    # Direct restart without stop() must also invalidate the cached True result.
+    await order_producer.start()
+    assert await order_producer.check_health(use_cache=True) is False
+    assert kafka_instances[2].client.fetch_all_metadata.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_check_health_returns_false_when_stopped_while_waiting_on_lock():
+    """Return False if producer becomes None while waiting on the health lock."""
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    async def slow_fetch_metadata() -> object:
+        probe_started.set()
+        await release_probe.wait()
+        return object()
+
+    order_producer = OrderProducer(health_cache_ttl=5.0)
+    mock_kafka = MagicMock()
+    mock_kafka.stop = AsyncMock()
+    mock_kafka.client = MagicMock()
+    mock_kafka.client.fetch_all_metadata = AsyncMock(side_effect=slow_fetch_metadata)
+    order_producer.producer = cast(AIOKafkaProducer, mock_kafka)
+
+    first_check = asyncio.create_task(order_producer.check_health(use_cache=True))
+    await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+
+    # Queue a second cached caller behind _health_check_lock while producer is
+    # still present, then stop the producer before the lock is released.
+    waiting_check = asyncio.create_task(order_producer.check_health(use_cache=True))
+    await asyncio.sleep(0)
+    await order_producer.stop()
+    release_probe.set()
+
+    first_result, waiting_result = await asyncio.gather(first_check, waiting_check)
+
+    assert first_result is True
+    assert waiting_result is False
+    assert order_producer._last_health_result is None
+    assert order_producer._last_health_checked_at is None
+    assert mock_kafka.client.fetch_all_metadata.await_count == 1

@@ -256,7 +256,11 @@ def test_ws_handles_binary_frames_without_crashing(matching_engine, monkeypatch)
         assert snapshot["type"] == "snapshot"
 
         ws.send_bytes(b"\x00\x01\x02")
-        ws_manager.broadcast({"type": "deltas", "data": [{"seq": 2}]}, "TICKER")
+        ws.portal.call(
+            ws_manager.broadcast,
+            {"type": "deltas", "data": [{"seq": 2}]},
+            "TICKER",
+        )
         live_update = ws.receive_json()
         assert live_update == {"type": "deltas", "data": [{"seq": 2}]}
 
@@ -289,7 +293,11 @@ def test_ws_lowercase_ticker_subscribes_under_canonical_ticker(
         assert ws_manager.get_connection_count("TICKER") == 1
         assert ws_manager.get_connection_count("ticker") == 0
 
-        ws_manager.broadcast({"type": "deltas", "data": [{"seq": 2}]}, "TICKER")
+        ws.portal.call(
+            ws_manager.broadcast,
+            {"type": "deltas", "data": [{"seq": 2}]},
+            "TICKER",
+        )
         live_update = ws.receive_json()
         assert live_update == {"type": "deltas", "data": [{"seq": 2}]}
 
