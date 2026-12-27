@@ -23,6 +23,7 @@ async def test_run_simulation_maps_cli_arguments_to_simulator(
         workers=3,
         producers=4,
         queue_size=500,
+        cancel_ratio=0.25,
     )
 
     await cli.run_simulation(args)
@@ -37,6 +38,7 @@ async def test_run_simulation_maps_cli_arguments_to_simulator(
         num_workers=3,
         queue_size=500,
         num_producers=4,
+        cancel_ratio=0.25,
     )
     simulator.run_with_http.assert_awaited_once_with("http://gateway:8000")
 
@@ -64,3 +66,23 @@ def test_parser_rejects_non_positive_counts(argument: str) -> None:
 
     with pytest.raises(SystemExit):
         parser.parse_args([argument, "0"])
+
+
+def test_parser_parses_default_and_valid_cancel_ratio() -> None:
+    """Accept valid cancel-ratio values including 0.0 and default 0.2."""
+    parser = cli.build_parser()
+
+    assert parser.parse_args([]).cancel_ratio == pytest.approx(0.2)
+    assert parser.parse_args(["--cancel-ratio", "0"]).cancel_ratio == 0.0
+    assert parser.parse_args(["--cancel-ratio", "0.35"]).cancel_ratio == pytest.approx(
+        0.35
+    )
+
+
+@pytest.mark.parametrize("raw_value", ["-0.1", "1.0", "1.5", "nan"])
+def test_parser_rejects_invalid_cancel_ratio(raw_value: str) -> None:
+    """Reject cancel-ratio CLI values outside [0.0, 1.0)."""
+    parser = cli.build_parser()
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--cancel-ratio", raw_value])
