@@ -3,6 +3,7 @@ from decimal import Decimal, InvalidOperation
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from order_book_simulator.common.events import MAX_NUMERIC_20_8_SCALE
 from order_book_simulator.common.models import OrderRequest, OrderType
 from order_book_simulator.database.db_models import Stock
 from order_book_simulator.database.queries import get_stock_by_ticker
@@ -14,13 +15,48 @@ MAX_ORDER_PRICE = Decimal(100_000)
 MAX_ORDER_NOTIONAL = Decimal(10**12)
 
 
+def _effective_price_precision(price_precision: int) -> int:
+    """Clamp configured price precision to PostgreSQL NUMERIC(20, 8) scale."""
+    return max(0, min(price_precision, MAX_NUMERIC_20_8_SCALE))
+
+
 def _has_valid_price_precision(price: Decimal, price_precision: int) -> bool:
     """Return whether a price is on the stock's configured tick size."""
-    tick_size = Decimal(1).scaleb(-price_precision)
+    tick_size = Decimal(1).scaleb(-_effective_price_precision(price_precision))
     try:
         return price == price.quantize(tick_size)
     except InvalidOperation:
         return False
+
+
+def canonicalize_quantity(quantity: Decimal) -> Decimal:
+    """Return a validated whole-share quantity with zero fractional scale.
+
+    Args:
+        quantity: A validated finite integral share quantity.
+
+    Returns:
+        The canonical integral Decimal without excess trailing zeros or
+        scientific-notation exponents.
+    """
+    return quantity.quantize(Decimal(1))
+
+
+def canonicalize_price(price: Decimal | None, price_precision: int) -> Decimal | None:
+    """Return a validated limit price quantised to the stock's tick scale.
+
+    Args:
+        price: A validated limit price, or None for market orders.
+        price_precision: Number of fractional decimal places for the stock.
+
+    Returns:
+        The canonical Decimal quantised to the stock's precision (capped at
+        NUMERIC(20, 8) scale), or None when ``price`` is None.
+    """
+    if price is None:
+        return None
+    tick_size = Decimal(1).scaleb(-_effective_price_precision(price_precision))
+    return price.quantize(tick_size)
 
 
 async def validate_order(order_request: OrderRequest, db: AsyncSession) -> Stock:

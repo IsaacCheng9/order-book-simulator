@@ -16,7 +16,11 @@ from order_book_simulator.common.models import (
 from order_book_simulator.database.connection import get_db
 from order_book_simulator.database.queries import get_stock_by_ticker
 from order_book_simulator.gateway.app_state import app_state
-from order_book_simulator.gateway.validation import validate_order
+from order_book_simulator.gateway.validation import (
+    canonicalize_price,
+    canonicalize_quantity,
+    validate_order,
+)
 
 order_book_router = APIRouter()
 
@@ -83,6 +87,8 @@ async def create_order(
 
     async with db.begin():
         stock = await validate_order(order_request, db)
+        canonical_price = canonicalize_price(order_request.price, stock.price_precision)
+        canonical_quantity = canonicalize_quantity(order_request.quantity)
 
         order_record: OrderRecord = {
             "id": uuid4(),
@@ -91,8 +97,8 @@ async def create_order(
             "user_id": order_request.user_id,
             "type": order_request.type,
             "side": order_request.side,
-            "price": order_request.price,
-            "quantity": order_request.quantity,
+            "price": canonical_price,
+            "quantity": canonical_quantity,
             "time_in_force": order_request.time_in_force,
             "client_order_id": order_request.client_order_id,
             "status": OrderStatus.PENDING,

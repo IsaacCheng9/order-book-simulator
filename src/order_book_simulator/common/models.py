@@ -5,7 +5,7 @@ from enum import Enum
 from typing import TypedDict
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 MAX_DELTA_HISTORY = 2000
 DEFAULT_ORDER_USER_ID = UUID("00000000-0000-0000-0000-000000000000")
@@ -38,6 +38,14 @@ class OrderRequest(BaseModel):
     quantity: Decimal
     time_in_force: str | None = Field(default=None, max_length=20)
     client_order_id: str | None = Field(default=None, max_length=100)
+
+    @field_validator("ticker", "time_in_force", "client_order_id")
+    @classmethod
+    def _reject_nul_bytes(cls, value: str | None) -> str | None:
+        """Reject NUL bytes that Kafka consumers and PostgreSQL reject."""
+        if value is not None and "\x00" in value:
+            raise ValueError("must not contain NUL bytes")
+        return value
 
 
 class OrderResponse(BaseModel):
