@@ -77,10 +77,10 @@ def _create_draining_websockets(count: int) -> tuple[list[AsyncMock], list[int]]
     for _ in range(count):
         ws = AsyncMock()
 
-        async def _send_json(_msg: Any) -> None:
+        async def _send_text(_msg: Any) -> None:
             delivered[0] += 1
 
-        ws.send_json = AsyncMock(side_effect=_send_json)
+        ws.send_text = AsyncMock(side_effect=_send_text)
         mocks.append(ws)
     return mocks, delivered
 
