@@ -208,3 +208,122 @@ async def test_get_vwap_queries_open_upper_stream_bound(
 
     assert await analytics.get_vwap(stock_id, window=timedelta(minutes=1)) is None
     assert recorded_kwargs and recorded_kwargs[0]["max"] == "+"
+
+
+@pytest.mark.asyncio
+async def test_get_vwap_survives_1500_non_trade_depth_updates(redis_stream_client):
+    """Keep trade entries available for 1-minute VWAP past 1,000 depth updates."""
+    stock_id = uuid4()
+    analytics = MarketDataAnalytics(redis_stream_client)
+    bids = [create_price_level(Decimal("100.00"), Decimal(10))]
+    asks = [create_price_level(Decimal("101.00"), Decimal(10))]
+
+    await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        bid_levels=bids,
+        ask_levels=asks,
+        last_trade_price=Decimal("100.50"),
+        last_trade_quantity=Decimal(25),
+        trades=[{"price": Decimal("100.50"), "quantity": Decimal(25)}],
+        sequence_number=1,
+    )
+
+    for seq in range(2, 1502):
+        await analytics.record_state_from_order_book(
+            stock_id=stock_id,
+            bid_levels=bids,
+            ask_levels=asks,
+            last_trade_price=Decimal("100.50"),
+            last_trade_quantity=Decimal(25),
+            trades=[],
+            sequence_number=seq,
+        )
+
+    # Confirm the combined depth stream evicted the original trade entry.
+    depth_entries = await redis_stream_client.xrange(
+        f"market_data:{stock_id}", min="-", max="+"
+    )
+    assert len(depth_entries) == 1000
+    assert all(fields["trade_volume"] == "" for _, fields in depth_entries)
+
+    # VWAP must still include the trade from the dedicated trade stream.
+    vwap = await analytics.get_vwap(stock_id, window=timedelta(minutes=1))
+    assert vwap == Decimal("100.50")
+
+
+@pytest.mark.asyncio
+async def test_record_trade_stream_uses_minid_and_deduplicates_sequence(
+    redis_stream_client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Trim the trade stream by minid (not maxlen) and skip duplicate seqs."""
+    stock_id = uuid4()
+    analytics = MarketDataAnalytics(redis_stream_client)
+    xadd_calls: list[dict] = []
+    original_xadd = redis_stream_client.xadd
+
+    async def spy_xadd(key, fields, **kwargs):
+        xadd_calls.append({"key": key, "fields": fields, "kwargs": kwargs})
+        return await original_xadd(key, fields, **kwargs)
+
+    monkeypatch.setattr(redis_stream_client, "xadd", spy_xadd)
+
+    await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        bid_levels=[],
+        ask_levels=[],
+        last_trade_price=Decimal("100.00"),
+        last_trade_quantity=Decimal(10),
+        trades=[{"price": Decimal("100.00"), "quantity": Decimal(10)}],
+        sequence_number=7,
+    )
+    # Replaying the same sequence number must not append duplicate entries.
+    await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        bid_levels=[],
+        ask_levels=[],
+        last_trade_price=Decimal("100.00"),
+        last_trade_quantity=Decimal(10),
+        trades=[{"price": Decimal("100.00"), "quantity": Decimal(10)}],
+        sequence_number=7,
+    )
+
+    trade_calls = [
+        call for call in xadd_calls if call["key"] == f"market_data_trades:{stock_id}"
+    ]
+    assert len(trade_calls) == 1
+    assert "minid" in trade_calls[0]["kwargs"]
+    assert "maxlen" not in trade_calls[0]["kwargs"]
+
+
+@pytest.mark.asyncio
+async def test_get_market_depth_decodes_bytes_stream_fields(
+    redis_stream_client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Handle decode_responses=False Redis clients without raising KeyError."""
+    stock_id = uuid4()
+    analytics = MarketDataAnalytics(redis_stream_client)
+
+    async def bytes_xrevrange(key, max="+", min="-", count=1, **kwargs):
+        return [
+            (
+                b"1-0",
+                {
+                    b"bid_depth": b"15",
+                    b"ask_depth": b"7",
+                    b"spread": b"1.00",
+                    b"mid_price": b"100.50",
+                },
+            )
+        ]
+
+    monkeypatch.setattr(redis_stream_client, "xrevrange", bytes_xrevrange)
+
+    depth = await analytics.get_market_depth(stock_id)
+    assert depth == {
+        "bid_depth": Decimal(15),
+        "ask_depth": Decimal(7),
+        "spread": Decimal("1.00"),
+        "mid_price": Decimal("100.50"),
+    }

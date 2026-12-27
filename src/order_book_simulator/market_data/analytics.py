@@ -10,6 +10,8 @@ from redis.typing import EncodableT, FieldT
 
 from order_book_simulator.common.models import OrderBookState, PriceLevel
 
+DEFAULT_TRADE_STREAM_RETENTION = timedelta(hours=1)
+
 
 class MarketDataAnalytics:
     """
@@ -24,15 +26,23 @@ class MarketDataAnalytics:
         _window_size: Number of entries to maintain in each stream
     """
 
-    def __init__(self, redis_client: Redis) -> None:
+    def __init__(
+        self,
+        redis_client: Redis,
+        *,
+        trade_retention: timedelta = DEFAULT_TRADE_STREAM_RETENTION,
+    ) -> None:
         """
         Creates a new analytics instance.
 
         Args:
-            redis_client: Redis client for storing analytics data
+            redis_client: Redis client for storing analytics data.
+            trade_retention: Minimum age window retained in the trade stream
+                for VWAP queries.
         """
         self.redis = redis_client
-        self._window_size = 1000  # Keep last 1000 entries
+        self._window_size = 1000  # Keep last 1000 depth entries.
+        self._trade_retention = trade_retention
 
     def _get_stream_key(self, stock_id: UUID) -> str:
         """
@@ -45,6 +55,27 @@ class MarketDataAnalytics:
             Redis key string for the stock's market data stream
         """
         return f"market_data:{stock_id}"
+
+    def _get_trade_stream_key(self, stock_id: UUID) -> str:
+        """Return the dedicated Redis stream key for a stock's trades.
+
+        Args:
+            stock_id: Unique identifier of the stock.
+
+        Returns:
+            Redis key string for the stock's trade stream.
+        """
+        return f"market_data_trades:{stock_id}"
+
+    async def _get_latest_sequence_number(self, stream_key: str) -> int | None:
+        """Return the latest recorded sequence number in a stream, if any."""
+        latest = await self.redis.xrevrange(stream_key, max="+", min="-", count=1)
+        if not latest:
+            return None
+        has_seq, raw_seq = self._read_stream_field(latest[0][1], "sequence_number")
+        if not has_seq or raw_seq == "":
+            return None
+        return int(raw_seq)
 
     async def record_state(self, state: OrderBookState) -> None:
         """
@@ -111,20 +142,9 @@ class MarketDataAnalytics:
         """
         stream_key = self._get_stream_key(stock_id)
         if sequence_number is not None:
-            latest = await self.redis.xrevrange(stream_key, max="+", min="-", count=1)
-            if latest:
-                latest_fields = latest[0][1]
-                raw_seq = latest_fields.get("sequence_number")
-                if raw_seq is None:
-                    raw_seq = latest_fields.get(b"sequence_number")
-                if raw_seq is not None:
-                    decoded_seq = (
-                        raw_seq.decode()
-                        if isinstance(raw_seq, (bytes, bytearray))
-                        else str(raw_seq)
-                    )
-                    if int(decoded_seq) >= sequence_number:
-                        return
+            latest_seq = await self._get_latest_sequence_number(stream_key)
+            if latest_seq is not None and latest_seq >= sequence_number:
+                return
 
         best_bid = max(bid_levels, key=lambda x: x.price).price if bid_levels else None
         best_ask = min(ask_levels, key=lambda x: x.price).price if ask_levels else None
@@ -169,6 +189,41 @@ class MarketDataAnalytics:
         if sequence_number is not None:
             market_data["sequence_number"] = str(sequence_number)
 
+        # Write trades to a dedicated age-trimmed stream so high-frequency
+        # non-trade depth updates never evict trades needed by VWAP windows.
+        if trade_volume > 0:
+            trade_stream_key = self._get_trade_stream_key(stock_id)
+            should_record_trade = True
+            if sequence_number is not None:
+                latest_trade_seq = await self._get_latest_sequence_number(
+                    trade_stream_key
+                )
+                if latest_trade_seq is not None and latest_trade_seq >= sequence_number:
+                    should_record_trade = False
+            if should_record_trade:
+                trade_data: dict[str, Any] = {
+                    "timestamp": now.isoformat(),
+                    "trade_notional": str(trade_notional),
+                    "trade_volume": str(trade_volume),
+                    "last_trade_price": str(last_trade_price)
+                    if last_trade_price is not None
+                    else "",
+                    "last_trade_quantity": str(last_trade_quantity)
+                    if last_trade_quantity is not None
+                    else "",
+                }
+                if sequence_number is not None:
+                    trade_data["sequence_number"] = str(sequence_number)
+                min_trade_ms = max(
+                    0, int((now - self._trade_retention).timestamp() * 1000)
+                )
+                await self.redis.xadd(
+                    trade_stream_key,
+                    cast(dict[FieldT, EncodableT], trade_data),
+                    minid=f"{min_trade_ms}-0",
+                    approximate=True,
+                )
+
         await self.redis.xadd(
             stream_key,
             cast(dict[FieldT, EncodableT], market_data),
@@ -197,8 +252,14 @@ class MarketDataAnalytics:
         # with sequence > 0 (or slight clock skew) are included.
         start_id = f"{start_time}-0"
         entries = await self.redis.xrange(
-            self._get_stream_key(stock_id), min=start_id, max="+"
+            self._get_trade_stream_key(stock_id), min=start_id, max="+"
         )
+        if not entries:
+            # Fall back to the combined market-data stream for pre-existing
+            # entries or legacy record_state() callers.
+            entries = await self.redis.xrange(
+                self._get_stream_key(stock_id), min=start_id, max="+"
+            )
 
         if not entries:
             return None
@@ -261,15 +322,15 @@ class MarketDataAnalytics:
             return {}
 
         entry = latest[0][1]
+        _, bid_depth = self._read_stream_field(entry, "bid_depth")
+        _, ask_depth = self._read_stream_field(entry, "ask_depth")
+        _, spread = self._read_stream_field(entry, "spread")
+        _, mid_price = self._read_stream_field(entry, "mid_price")
         return {
-            "bid_depth": Decimal(entry["bid_depth"])
-            if entry["bid_depth"]
-            else Decimal(0),
-            "ask_depth": Decimal(entry["ask_depth"])
-            if entry["ask_depth"]
-            else Decimal(0),
-            "spread": Decimal(entry["spread"]) if entry["spread"] else None,
-            "mid_price": Decimal(entry["mid_price"]) if entry["mid_price"] else None,
+            "bid_depth": Decimal(bid_depth) if bid_depth else Decimal(0),
+            "ask_depth": Decimal(ask_depth) if ask_depth else Decimal(0),
+            "spread": Decimal(spread) if spread else None,
+            "mid_price": Decimal(mid_price) if mid_price else None,
         }
 
     async def get_analytics_stream(
