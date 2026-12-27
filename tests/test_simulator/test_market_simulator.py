@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from order_book_simulator.common.models import OrderSide, OrderType
 from order_book_simulator.simulator import (
     market_simulator as simulator_module,
 )
@@ -13,6 +14,10 @@ from order_book_simulator.simulator import (
 from order_book_simulator.simulator.market_simulator import MarketSimulator
 from order_book_simulator.simulator.market_simulator_stats import (
     MarketSimulatorStats,
+)
+from order_book_simulator.simulator.random_order_generator import (
+    RandomOrderGenerator,
+    SharedPriceState,
 )
 
 
@@ -203,3 +208,111 @@ def test_simulator_stats_tracks_counts_and_rolling_rate(
     assert stats.total_orders == 35
     assert stats.get_current_rate() == pytest.approx(5.0)
     assert list(stats.window_timestamps) == [102.0, 107.0]
+
+
+def test_producers_share_single_coherent_price_state() -> None:
+    """Share one fair price state across all producers in a simulator."""
+    simulator = MarketSimulator(
+        tickers=["AAPL", "MSFT"],
+        base_prices={"AAPL": 175.0, "MSFT": 380.0},
+        min_order_sizes={"AAPL": Decimal(1), "MSFT": Decimal(1)},
+        max_order_sizes={"AAPL": Decimal(10), "MSFT": Decimal(10)},
+        num_producers=4,
+    )
+
+    assert len(simulator.producers) == 4
+    for producer in simulator.producers:
+        assert producer.price_state is simulator.price_state
+        assert producer._last_prices is simulator.price_state.prices
+
+    # Advancing the fair price from one producer updates all sibling producers.
+    simulator.price_state.prices["AAPL"] = 190.0
+    updated = simulator.producers[0].price_state.step("AAPL")
+    for producer in simulator.producers[1:]:
+        assert producer.price_state.get_price("AAPL") == updated
+
+
+def test_shared_price_state_mean_reverts_and_clamps_bounds() -> None:
+    """Pull drifted prices back toward base price and respect floor bounds."""
+    price_state = SharedPriceState(
+        base_prices={"AAPL": 100.0, "PENNY": 0.01},
+        price_volatility=0.0,
+        mean_reversion_speed=0.2,
+    )
+
+    # Drifted above base: reverts monotonically downward toward 100.0.
+    price_state.prices["AAPL"] = 115.0
+    first_down = price_state.step("AAPL")
+    second_down = price_state.step("AAPL")
+    assert first_down == pytest.approx(112.0)
+    assert second_down == pytest.approx(109.6)
+
+    # Drifted below base: reverts monotonically upward toward 100.0.
+    price_state.prices["AAPL"] = 85.0
+    first_up = price_state.step("AAPL")
+    assert first_up == pytest.approx(88.0)
+
+    # Extreme shock still respects [0.8 * base, 1.2 * base] and >= 0.01 floor.
+    noisy_state = SharedPriceState(
+        base_prices={"AAPL": 100.0, "PENNY": 0.01},
+        price_volatility=10.0,
+        mean_reversion_speed=0.05,
+    )
+    for _ in range(100):
+        aapl_price = noisy_state.step("AAPL")
+        penny_price = noisy_state.step("PENNY")
+        assert 80.0 <= aapl_price <= 120.0
+        assert penny_price >= 0.01
+
+
+def test_passive_and_aggressive_limit_quotes_bracket_mid_price() -> None:
+    """Place passive quotes behind mid and aggressive quotes across mid."""
+    passive_state = SharedPriceState(
+        base_prices={"TEST": 100.0},
+        price_volatility=0.0,
+        mean_reversion_speed=0.0,
+    )
+    passive_gen = RandomOrderGenerator(
+        tickers=["TEST"],
+        base_prices={"TEST": 100.0},
+        min_order_sizes={"TEST": Decimal(1)},
+        max_order_sizes={"TEST": Decimal(10)},
+        market_order_ratio=0.0,
+        aggressive_limit_ratio=0.0,
+        max_spread_ticks=5,
+        price_state=passive_state,
+    )
+
+    seen_sides: set[OrderSide] = set()
+    for _ in range(100):
+        order = passive_gen._generate_single_order_randomly()
+        assert order.type == OrderType.LIMIT
+        assert order.price is not None
+        seen_sides.add(order.side)
+        if order.side == OrderSide.BUY:
+            assert Decimal("99.95") <= order.price < Decimal("100.00")
+        else:
+            assert Decimal("100.00") < order.price <= Decimal("100.05")
+    assert seen_sides == {OrderSide.BUY, OrderSide.SELL}
+
+    aggressive_gen = RandomOrderGenerator(
+        tickers=["TEST"],
+        base_prices={"TEST": 100.0},
+        min_order_sizes={"TEST": Decimal(1)},
+        max_order_sizes={"TEST": Decimal(10)},
+        market_order_ratio=0.0,
+        aggressive_limit_ratio=1.0,
+        max_spread_ticks=5,
+        price_state=passive_state,
+    )
+    seen_aggressive_sides: set[OrderSide] = set()
+    for _ in range(100):
+        order = aggressive_gen._generate_single_order_randomly()
+        assert order.type == OrderType.LIMIT
+        assert order.price is not None
+        seen_aggressive_sides.add(order.side)
+        if order.side == OrderSide.BUY:
+            assert Decimal("100.00") < order.price <= Decimal("100.05")
+        else:
+            assert Decimal("99.95") <= order.price < Decimal("100.00")
+    assert seen_aggressive_sides == {OrderSide.BUY, OrderSide.SELL}

@@ -12,6 +12,7 @@ from order_book_simulator.common.models import OrderRequest
 from order_book_simulator.simulator.market_simulator_stats import MarketSimulatorStats
 from order_book_simulator.simulator.random_order_generator import (
     RandomOrderGenerator,
+    SharedPriceState,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,12 +83,14 @@ class MarketSimulator:
         if self.rate_mode not in ["fixed", "variable"]:
             raise ValueError("Mode must be either 'fixed' or 'variable'")
 
+        self.price_state = SharedPriceState(base_prices=base_prices)
         self.generator = RandomOrderGenerator(
             tickers=tickers,
             base_prices=base_prices,
             min_order_sizes=min_order_sizes,
             max_order_sizes=max_order_sizes,
             orders_per_second=initial_orders_per_second,
+            price_state=self.price_state,
         )
         # Rate control parameters
         self.rate_increase_factor = rate_increase_factor
@@ -136,6 +139,12 @@ class MarketSimulator:
                 min_order_sizes=self.generator.min_order_sizes,
                 max_order_sizes=self.generator.max_order_sizes,
                 orders_per_second=orders_per_producer,
+                price_volatility=self.generator.price_volatility,
+                market_order_ratio=self.generator.market_order_ratio,
+                mean_reversion_speed=self.generator.mean_reversion_speed,
+                aggressive_limit_ratio=self.generator.aggressive_limit_ratio,
+                max_spread_ticks=self.generator.max_spread_ticks,
+                price_state=self.price_state,
             )
             self.producers.append(producer)
 
