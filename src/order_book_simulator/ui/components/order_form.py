@@ -2,6 +2,7 @@ from uuid import uuid4
 
 import streamlit as st
 
+from order_book_simulator.common.models import TimeInForce
 from order_book_simulator.ui.components.api_client import (
     get_all_stocks,
     submit_order,
@@ -44,6 +45,20 @@ def create_order_form() -> None:
             side = st.selectbox(
                 "Side", ["BUY", "SELL"], help="Choose whether to buy or sell"
             )
+
+            # Time in force
+            time_in_force = st.selectbox(
+                "Time in Force",
+                [tif.value for tif in TimeInForce],
+                index=0,
+                help=(
+                    "GTC rests until filled or cancelled; DAY behaves "
+                    "identically to GTC (no market-close expiry); IOC fills "
+                    "immediately and cancels any remainder; FOK fills "
+                    "completely or cancels."
+                ),
+            )
+            st.caption("Note: DAY behaves identically to GTC in this simulator.")
 
         with col2:
             # Quantity
@@ -107,13 +122,16 @@ def create_order_form() -> None:
                 "side": side,
                 "quantity": str(quantity),
                 "price": str(price) if price is not None else None,
+                "time_in_force": time_in_force,
             }
             with st.spinner("Submitting order..."):
                 response = submit_order(order_data)
             if response:
+                order_id = response.get("id")
+                if order_id:
+                    st.session_state.last_submitted_order_id = order_id
                 st.success(
-                    "Order submitted successfully! "
-                    f"Order ID: {response.get('id', 'N/A')}"
+                    f"Order submitted successfully! Order ID: {order_id or 'N/A'}"
                 )
                 st.json(response)
             else:
