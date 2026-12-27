@@ -1295,3 +1295,137 @@ async def test_delayed_assignment_with_listener_replays_once_without_redundant_p
     book = engine.order_books[stock_id]
     assert book.delta_buffer.current_sequence == 2
     assert book.ask_levels == {}
+
+
+@pytest.mark.asyncio
+async def test_rebalance_during_cache_sync_retries_without_dict_mutation_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Retry replay cleanly if a rebalance clears order_books during cache sync."""
+    aapl_id = uuid4()
+    msft_id = uuid4()
+    aapl_sell_id = str(uuid4())
+    msft_buy_id = str(uuid4())
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+
+    cluster = InMemoryKafkaCluster()
+    cluster.append(
+        {
+            "type": "order",
+            "id": aapl_sell_id,
+            "stock_id": str(aapl_id),
+            "ticker": "AAPL",
+            "side": "SELL",
+            "order_type": "LIMIT",
+            "price": "100.00",
+            "quantity": "10",
+            "gateway_received_at": base.isoformat(),
+        }
+    )
+    cluster.append(
+        {
+            "type": "order",
+            "id": msft_buy_id,
+            "stock_id": str(msft_id),
+            "ticker": "MSFT",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "price": "200.00",
+            "quantity": "15",
+            "gateway_received_at": (base + timedelta(seconds=1)).isoformat(),
+        }
+    )
+    cluster.committed_offset = 2
+
+    class ListenerAwareConsumer(ReplayableKafkaConsumer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.listener: Any = None
+
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del topics, pattern
+            self.listener = listener
+
+        async def start(self) -> None:
+            await super().start()
+            if self.listener is not None:
+                self.listener.on_partitions_assigned({self._cluster.tp})
+
+    ListenerAwareConsumer.cluster = cluster
+    ListenerAwareConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", ListenerAwareConsumer
+    )
+
+    mock_multicast = MagicMock(spec=MulticastPublisher)
+    engine = MatchingEngine(
+        AsyncMock(),
+        MarketDataAnalytics(order_book_cache.redis),
+        multicast_publisher=cast(MulticastPublisher, mock_multicast),
+    )
+
+    ready_observations: list[dict[str, Any]] = []
+    consumer: OrderConsumer | None = None
+
+    async def on_ready() -> None:
+        assert consumer is not None
+        ready_observations.append(
+            {
+                "books": set(engine.order_books.keys()),
+                "aapl_seq": engine.order_books[aapl_id].delta_buffer.current_sequence,
+                "msft_seq": engine.order_books[msft_id].delta_buffer.current_sequence,
+                "aapl_redis_seq": (
+                    await order_book_cache.get_current_delta_sequence_number(aapl_id)
+                ),
+                "msft_redis_seq": (
+                    await order_book_cache.get_current_delta_sequence_number(msft_id)
+                ),
+                "generations_equal": (
+                    consumer._replayed_generation == consumer._rebalance_generation
+                ),
+            }
+        )
+
+    consumer = OrderConsumer(matching_engine=engine, on_ready=on_ready)
+
+    original_replace = order_book_cache.replace_order_book_and_deltas
+    replace_calls = 0
+    rebalanced = False
+
+    async def rebalancing_replace(
+        stock_id: UUID,
+        snapshot: dict[str, Any],
+        deltas: list[Any],
+        current_sequence: int,
+    ) -> None:
+        nonlocal replace_calls, rebalanced
+        replace_calls += 1
+        await original_replace(stock_id, snapshot, deltas, current_sequence)
+        if not rebalanced:
+            rebalanced = True
+            assert consumer is not None
+            consumer._handle_partitions_revoked({cluster.tp})
+            consumer._handle_partitions_assigned({cluster.tp})
+
+    monkeypatch.setattr(
+        order_book_cache,
+        "replace_order_book_and_deltas",
+        rebalancing_replace,
+    )
+
+    await consumer.start()
+
+    # First pass synced 2 books (rebalance fired on the 1st), retry synced 2 more.
+    assert replace_calls == 4
+    assert len(ready_observations) == 1
+    assert ready_observations[0]["books"] == {aapl_id, msft_id}
+    assert ready_observations[0]["aapl_seq"] == 1
+    assert ready_observations[0]["msft_seq"] == 1
+    assert ready_observations[0]["aapl_redis_seq"] == 1
+    assert ready_observations[0]["msft_redis_seq"] == 1
+    assert ready_observations[0]["generations_equal"] is True
+    assert set(engine.order_books.keys()) == {aapl_id, msft_id}
+    assert UUID(aapl_sell_id) in engine.order_books[aapl_id].order_id_to_order
+    assert UUID(msft_buy_id) in engine.order_books[msft_id].order_id_to_order

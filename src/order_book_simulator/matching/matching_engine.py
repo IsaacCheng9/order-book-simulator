@@ -241,7 +241,7 @@ class MatchingEngine:
         current snapshot, bounded delta history, and sequence watermark for
         every recovered stock, even if Redis started empty.
         """
-        for stock_id, order_book in self.order_books.items():
+        for stock_id, order_book in list(self.order_books.items()):
             current_sequence = order_book.delta_buffer.current_sequence
             await order_book_cache.replace_order_book_and_deltas(
                 stock_id,
