@@ -46,12 +46,14 @@ for _ = 1, num_deltas do
 end
 
 local new_trades = {}
-for _ = 1, num_trades do
-    local t_seq = tonumber(ARGV[idx])
-    local t_payload = ARGV[idx + 1]
-    idx = idx + 2
-    if t_seq > current_seq then
-        new_trades[#new_trades + 1] = t_payload
+if max_trade_history > 0 then
+    for _ = 1, num_trades do
+        local t_seq = tonumber(ARGV[idx])
+        local t_payload = ARGV[idx + 1]
+        idx = idx + 2
+        if t_seq > current_seq then
+            new_trades[#new_trades + 1] = t_payload
+        end
     end
 end
 
@@ -67,7 +69,9 @@ if #new_deltas > 0 then
     redis.call('SET', seq_key, tostring(latest_seq))
 end
 
-if #new_trades > 0 then
+if max_trade_history <= 0 then
+    redis.call('DEL', trades_key)
+elseif #new_trades > 0 then
     for i = 1, #new_trades, chunk_size do
         local j = math.min(i + chunk_size - 1, #new_trades)
         redis.call('RPUSH', trades_key, unpack(new_trades, i, j))
@@ -85,6 +89,20 @@ local deltas_key = KEYS[1]
 local seq_key = KEYS[2]
 local since_seq = tonumber(ARGV[1])
 
+local function extract_seq(raw)
+    if not raw then
+        return nil
+    end
+    if cjson and cjson.decode then
+        local ok, decoded = pcall(cjson.decode, raw)
+        if ok and type(decoded) == 'table' then
+            return tonumber(decoded['sequence_number'])
+        end
+    end
+    local matched = string.match(raw, '"sequence_number"%s*:%s*(-?%d+)')
+    return tonumber(matched)
+end
+
 local raw_seq = redis.call('GET', seq_key)
 local current_seq = tonumber(raw_seq) or 0
 local list_len = redis.call('LLEN', deltas_key)
@@ -97,6 +115,14 @@ local raw_oldest = redis.call('LINDEX', deltas_key, 0)
 local raw_latest = redis.call('LINDEX', deltas_key, -1)
 
 if since_seq >= current_seq then
+    return {current_seq, list_len, raw_oldest, raw_latest, {}}
+end
+
+local oldest_seq = extract_seq(raw_oldest)
+local latest_seq = extract_seq(raw_latest)
+if (oldest_seq and since_seq < oldest_seq - 1)
+    or (latest_seq and latest_seq ~= current_seq)
+then
     return {current_seq, list_len, raw_oldest, raw_latest, {}}
 end
 
@@ -127,7 +153,13 @@ class OrderBookCache:
             redis_url: The Redis connection URL. Defaults to the ``REDIS_URL``
                 environment variable or ``redis://redis:6379/0``.
             max_trade_history: The maximum number of trades to keep in cache.
+                Must be non-negative; ``0`` disables trade history retention.
+
+        Raises:
+            ValueError: If ``max_trade_history`` is negative.
         """
+        if max_trade_history < 0:
+            raise ValueError("max_trade_history must be non-negative")
         self._redis_url = redis_url
         self._redis: Redis | None = None
         self.max_trade_history = max_trade_history
@@ -353,6 +385,10 @@ class OrderBookCache:
         if not trades:
             return
 
+        if self.max_trade_history == 0:
+            await self.redis.delete(self._get_trades_key(stock_id))
+            return
+
         if sequence_number is not None:
             current_seq = await self.get_current_delta_sequence_number(stock_id)
             if current_seq >= sequence_number:
@@ -490,7 +526,7 @@ class OrderBookCache:
         trades_key = self._get_trades_key(stock_id)
         serialised_snapshot = orjson.dumps(snapshot, default=str)
 
-        trade_list = trades or []
+        trade_list = trades if (trades and self.max_trade_history > 0) else []
         paired_trades = (
             self._pair_trades_with_sequences(deltas, trade_list) if trade_list else []
         )
@@ -551,7 +587,8 @@ class OrderBookCache:
                     if trade_seq > current_seq
                 ]
 
-        if not new_deltas and not serialised_trades:
+        clear_trades = self.max_trade_history == 0
+        if not new_deltas and not serialised_trades and not clear_trades:
             await self.redis.set(book_key, serialised_snapshot)
             return
 
@@ -562,7 +599,9 @@ class OrderBookCache:
                 if serialised_deltas:
                     pipe.rpush(deltas_key, *serialised_deltas)
                     pipe.ltrim(deltas_key, -MAX_DELTA_HISTORY, -1)
-                if serialised_trades:
+                if clear_trades:
+                    pipe.delete(trades_key)
+                elif serialised_trades:
                     pipe.rpush(trades_key, *serialised_trades)
                     pipe.ltrim(trades_key, -self.max_trade_history, -1)
                 if latest_seq is not None:
@@ -573,7 +612,9 @@ class OrderBookCache:
             if serialised_deltas:
                 await self.redis.rpush(deltas_key, *serialised_deltas)  # pyrefly: ignore[not-async]
                 await self.redis.ltrim(deltas_key, -MAX_DELTA_HISTORY, -1)  # pyrefly: ignore[not-async]
-            if serialised_trades:
+            if clear_trades:
+                await self.redis.delete(trades_key)
+            elif serialised_trades:
                 await self.redis.rpush(trades_key, *serialised_trades)  # pyrefly: ignore[not-async]
                 await self.redis.ltrim(trades_key, -self.max_trade_history, -1)  # pyrefly: ignore[not-async]
             if latest_seq is not None:

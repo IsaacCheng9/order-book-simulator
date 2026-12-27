@@ -575,3 +575,62 @@ def test_price_level_post_init_computes_total_quantity_for_existing_orders() -> 
     )
     assert level.total_quantity == Decimal("10.00")
     assert level.quantity == Decimal("10.00")
+
+
+def test_price_level_add_order_overwriting_existing_id_updates_total_quantity() -> None:
+    """Replace an existing order ID without double-counting total_quantity."""
+    shared_id = uuid4()
+    other_id = uuid4()
+    level = PriceLevel(price=Decimal("100.00"))
+
+    level.add_order(
+        OrderBookEntry(
+            id=shared_id,
+            order_type=OrderType.LIMIT,
+            side=OrderSide.BUY,
+            quantity=Decimal("10.00"),
+            price=Decimal("100.00"),
+            entry_time=1,
+        )
+    )
+    level.add_order(
+        OrderBookEntry(
+            id=other_id,
+            order_type=OrderType.LIMIT,
+            side=OrderSide.BUY,
+            quantity=Decimal("5.00"),
+            price=Decimal("100.00"),
+            entry_time=2,
+        )
+    )
+    assert level.total_quantity == Decimal("15.00")
+    assert level.order_count == 2
+
+    # Overwriting shared_id with a smaller quantity replaces its contribution.
+    level.add_order(
+        OrderBookEntry(
+            id=shared_id,
+            order_type=OrderType.LIMIT,
+            side=OrderSide.BUY,
+            quantity=Decimal("3.50"),
+            price=Decimal("100.00"),
+            entry_time=3,
+        )
+    )
+    assert level.total_quantity == Decimal("8.50")
+    assert level.quantity == Decimal("8.50")
+    assert level.order_count == 2
+
+    # Overwriting with a larger quantity still keeps exact resting total.
+    level.add_order(
+        OrderBookEntry(
+            id=shared_id,
+            order_type=OrderType.LIMIT,
+            side=OrderSide.BUY,
+            quantity=Decimal("12.25"),
+            price=Decimal("100.00"),
+            entry_time=4,
+        )
+    )
+    assert level.total_quantity == Decimal("17.25")
+    assert level.order_count == 2

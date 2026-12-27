@@ -198,7 +198,7 @@ async def benchmark_push_latency(
     num_operations: int = 200,
 ) -> None:
     """Measure per-operation order book -> async sender delivery latency."""
-    print("\nIn-Process Push Latency (Order Book -> Mock send_json Complete)")
+    print("\nIn-Process Push Latency (Order Book -> Mock send_text Complete)")
     print("-" * 82)
     print(
         f"{'Subscribers':>12} {'Operations':>12} "

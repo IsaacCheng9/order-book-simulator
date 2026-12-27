@@ -142,7 +142,10 @@ class PriceLevel:
             )
 
     def add_order(self, order: OrderBookEntry) -> None:
-        """Add an order to this level and increment total_quantity."""
+        """Add an order to this level and update total_quantity."""
+        existing = self.orders.get(order.id)
+        if existing is not None:
+            self.total_quantity -= existing.quantity
         self.orders[order.id] = order
         self.total_quantity += order.quantity
 
