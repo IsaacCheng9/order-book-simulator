@@ -9,6 +9,7 @@ from urllib.parse import quote
 import httpx
 import orjson
 
+from order_book_simulator.common.models import MAX_DELTA_HISTORY
 from order_book_simulator.multicast.wire_format import DELTA, HEARTBEAT, decode
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ class MulticastSubscriber:
         burst_threshold: int = 10,
         http_timeout: float = 5.0,
         interface: str = "0.0.0.0",
+        max_delta_history: int = MAX_DELTA_HISTORY,
     ):
         """Initialise the subscriber and join the multicast group.
 
@@ -40,14 +42,17 @@ class MulticastSubscriber:
                 incremental deltas to a full snapshot.
             http_timeout: Timeout in seconds for HTTP recovery requests.
             interface: Local IPv4 interface address used for IGMP membership.
+            max_delta_history: Maximum number of deltas retained per symbol.
 
         Raises:
-            ValueError: If group is not an IPv4 multicast address or interface
-                is not a valid IPv4 address.
+            ValueError: If group is not an IPv4 multicast address, interface
+                is not a valid IPv4 address, or max_delta_history is negative.
         """
         if not ipaddress.IPv4Address(group).is_multicast:
             raise ValueError(f"group must be an IPv4 multicast address: {group!r}")
         ipaddress.IPv4Address(interface)
+        if max_delta_history < 0:
+            raise ValueError("max_delta_history must be non-negative.")
 
         self.group = group
         self.port = port
@@ -55,6 +60,7 @@ class MulticastSubscriber:
         self.recovery_base_url = recovery_base_url.rstrip("/")
         self.burst_threshold = burst_threshold
         self.http_timeout = http_timeout
+        self.max_delta_history = max_delta_history
         self.expected_sequences: dict[str, int] = {}
         self.deltas_by_symbol: dict[str, list[dict[str, Any]]] = {}
         self.snapshots_by_symbol: dict[str, dict[str, Any]] = {}
@@ -95,6 +101,17 @@ class MulticastSubscriber:
         """Build the recovery URL for a specific symbol with path escaping."""
         return f"{self.recovery_base_url}/{quote(symbol, safe='')}"
 
+    def _record_deltas(self, symbol: str, deltas: list[dict[str, Any]]) -> None:
+        """Append deltas to symbol history while capping at max_delta_history."""
+        history = self.deltas_by_symbol.setdefault(symbol, [])
+        if self.max_delta_history <= 0:
+            history.clear()
+            return
+        history.extend(deltas)
+        excess = len(history) - self.max_delta_history
+        if excess > 0:
+            del history[:excess]
+
     def _drain_pending(self, symbol: str) -> None:
         """Apply any buffered ahead-of-order live deltas now contiguous."""
         pending = self._pending_deltas.get(symbol)
@@ -104,9 +121,12 @@ class MulticastSubscriber:
         # Drop any pending deltas already covered by snapshot or delta recovery.
         for seq in [s for s in pending if s < expected]:
             del pending[seq]
+        drained: list[dict[str, Any]] = []
         while expected in pending:
-            self.deltas_by_symbol.setdefault(symbol, []).append(pending.pop(expected))
+            drained.append(pending.pop(expected))
             expected += 1
+        if drained:
+            self._record_deltas(symbol, drained)
         self.expected_sequences[symbol] = expected
         if not pending:
             self._pending_deltas.pop(symbol, None)
@@ -223,9 +243,7 @@ class MulticastSubscriber:
             self._recover_snapshot(symbol)
             return
 
-        self.deltas_by_symbol.setdefault(symbol, []).extend(
-            delta for _, delta in missing
-        )
+        self._record_deltas(symbol, [delta for _, delta in missing])
         self.expected_sequences[symbol] = max(
             self.expected_sequences.get(symbol, 1), target_exclusive
         )
@@ -270,7 +288,7 @@ class MulticastSubscriber:
             expected = self.expected_sequences.get(symbol, 1)
 
         if sequence_number == expected:
-            self.deltas_by_symbol.setdefault(symbol, []).append(deserialised_payload)
+            self._record_deltas(symbol, [deserialised_payload])
             self.expected_sequences[symbol] = sequence_number + 1
             self._drain_pending(symbol)
         elif sequence_number > expected:

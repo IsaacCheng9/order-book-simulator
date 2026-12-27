@@ -1,3 +1,5 @@
+from collections import OrderedDict
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -27,6 +29,7 @@ from order_book_simulator.matching.delta_buffer import DeltaBuffer
 # Fixed namespace for deterministic UUIDv5 fill IDs across replays.
 FILL_ID_NAMESPACE = UUID("6f1e9c2a-8b4d-4f10-a91e-3c7d5e2b4a01")
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+DEFAULT_MAX_RECENT_ORDER_IDS = 100_000
 
 
 def _coerce_uuid(value: UUID | str) -> UUID:
@@ -38,6 +41,45 @@ class OrderRejectionError(ValueError):
     """Raised when an order fails deterministic matching-domain validation."""
 
 
+class _BoundedOrderIdTracker:
+    """Track active order IDs plus a bounded FIFO window of terminal IDs.
+
+    Provides O(1) membership checks across live resting orders and recently
+    completed or cancelled orders while keeping memory bounded and eviction
+    deterministic in log order.
+    """
+
+    def __init__(
+        self,
+        active_orders: dict[UUID, OrderBookEntry],
+        max_recent: int = DEFAULT_MAX_RECENT_ORDER_IDS,
+    ) -> None:
+        if max_recent < 0:
+            raise ValueError("max_recent_order_ids must be non-negative.")
+        self._active_orders = active_orders
+        self._max_recent = max_recent
+        self._recent: OrderedDict[UUID, None] = OrderedDict()
+
+    def record_terminal(self, order_id: UUID) -> None:
+        """Record a completed or cancelled order ID with FIFO eviction."""
+        if self._max_recent <= 0:
+            return
+        if order_id not in self._recent:
+            self._recent[order_id] = None
+            while len(self._recent) > self._max_recent:
+                self._recent.popitem(last=False)
+
+    def __contains__(self, order_id: object) -> bool:
+        return order_id in self._active_orders or order_id in self._recent
+
+    def __len__(self) -> int:
+        return len(self._active_orders) + len(self._recent)
+
+    def __iter__(self) -> Iterator[UUID]:
+        yield from self._active_orders
+        yield from self._recent
+
+
 class OrderBook:
     """
     Manages the limit order book for a single stock.
@@ -45,7 +87,12 @@ class OrderBook:
 
     SUPPORTED_ORDER_TYPES = frozenset({OrderType.LIMIT, OrderType.MARKET})
 
-    def __init__(self, stock_id: UUID, ticker: str):
+    def __init__(
+        self,
+        stock_id: UUID,
+        ticker: str,
+        max_recent_order_ids: int = DEFAULT_MAX_RECENT_ORDER_IDS,
+    ):
         self.stock_id: UUID = stock_id
         self.ticker: str = ticker
         self.bid_levels: SortedDict[Decimal, PriceLevel] = SortedDict(lambda x: -x)
@@ -53,10 +100,17 @@ class OrderBook:
         # Map the order ID to the order object for O(1) look-ups, which enables
         # us to fetch order details and cancel / modify orders efficiently.
         self.order_id_to_order: dict[UUID, OrderBookEntry] = {}
-        self.processed_order_ids: set[UUID] = set()
+        self.processed_order_ids: _BoundedOrderIdTracker = _BoundedOrderIdTracker(
+            self.order_id_to_order,
+            max_recent=max_recent_order_ids,
+        )
         self.delta_buffer: DeltaBuffer = DeltaBuffer()
         self._last_deltas: list[Delta] = []
         self._last_order_updates: list[dict[str, Any]] = []
+
+    def has_processed_order(self, order_id: UUID | str) -> bool:
+        """Return True if order_id is active or in the recent terminal window."""
+        return _coerce_uuid(order_id) in self.processed_order_ids
 
     @property
     def last_deltas(self) -> list[Delta]:
@@ -209,6 +263,7 @@ class OrderBook:
             for order_id in orders_to_remove:
                 del level.orders[order_id]
                 del self.order_id_to_order[order_id]
+                self.processed_order_ids.record_terminal(order_id)
 
             # Emit a level delta if this level was affected by matching.
             resting_side = OrderSide.SELL if is_buy else OrderSide.BUY
@@ -389,7 +444,6 @@ class OrderBook:
             client_order_id=client_order_id,
             created_at=created_at,
         )
-        self.processed_order_ids.add(order_id)
 
         # Match against the opposite side of the book.
         opposing_orders = self.ask_levels if is_buy else self.bid_levels
@@ -421,6 +475,10 @@ class OrderBook:
                 price_level.order_count,
                 timestamp=event_timestamp,
             )
+        else:
+            # Order completed or never rested (market order): track in the
+            # bounded recent-ID window for duplicate suppression.
+            self.processed_order_ids.record_terminal(incoming_order.id)
 
         if incoming_order.quantity == Decimal(0):
             incoming_status = OrderStatus.FILLED
@@ -515,6 +573,7 @@ class OrderBook:
 
         # Remove from the order tracking and record terminal cancellation state.
         del self.order_id_to_order[normalised_id]
+        self.processed_order_ids.record_terminal(normalised_id)
         self._last_order_updates.append(
             self._serialize_order_update(order, OrderStatus.CANCELLED, cancel_dt)
         )

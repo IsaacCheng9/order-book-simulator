@@ -356,3 +356,59 @@ def test_cancel_order_accepts_str_and_uuid_interchangeably(
 
     assert order_book.cancel_order(str(order["id"])) is True
     assert order["id"] not in order_book.order_id_to_order
+
+
+def test_bounded_processed_order_ids_keeps_active_and_evicts_oldest_terminal() -> None:
+    """Retain active resting orders indefinitely while bounding terminal IDs."""
+    book = OrderBook(stock_id=uuid4(), ticker="TEST", max_recent_order_ids=3)
+
+    # Active resting order must stay tracked even after many terminal orders.
+    resting_bid = create_order(price=Decimal(90), quantity=Decimal(10))
+    book.add_order(resting_bid)
+
+    terminal_ids = []
+    for _ in range(5):
+        sell = create_order(
+            price=Decimal(100), quantity=Decimal(5), side=OrderSide.SELL
+        )
+        book.add_order(sell)
+        assert book.cancel_order(sell["id"]) is True
+        terminal_ids.append(sell["id"])
+
+    assert resting_bid["id"] in book.processed_order_ids
+    assert book.has_processed_order(str(resting_bid["id"])) is True
+    # Only the 3 most recent terminal orders remain; the oldest 2 were evicted.
+    assert terminal_ids[0] not in book.processed_order_ids
+    assert terminal_ids[1] not in book.processed_order_ids
+    for recent_id in terminal_ids[2:]:
+        assert recent_id in book.processed_order_ids
+    assert len(book.processed_order_ids) == 4
+
+
+def test_bounded_processed_order_ids_tracks_completed_resting_and_market_orders() -> (
+    None
+):
+    """Move fully filled resting orders and market orders into the FIFO window."""
+    book = OrderBook(stock_id=uuid4(), ticker="TEST", max_recent_order_ids=2)
+
+    sell = create_order(price=Decimal(100), quantity=Decimal(5), side=OrderSide.SELL)
+    book.add_order(sell)
+    market_buy = create_order(
+        price=None, quantity=Decimal(5), order_type=OrderType.MARKET
+    )
+    book.add_order(market_buy)
+
+    assert sell["id"] not in book.order_id_to_order
+    assert sell["id"] in book.processed_order_ids
+    assert market_buy["id"] in book.processed_order_ids
+
+    # One more terminal order evicts the earliest terminal order (sell) in FIFO order.
+    empty_market = create_order(
+        price=None, quantity=Decimal(1), order_type=OrderType.MARKET
+    )
+    book.add_order(empty_market)
+
+    assert sell["id"] not in book.processed_order_ids
+    assert market_buy["id"] in book.processed_order_ids
+    assert empty_market["id"] in book.processed_order_ids
+    assert len(book.processed_order_ids) == 2
