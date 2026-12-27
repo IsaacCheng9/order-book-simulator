@@ -14,7 +14,11 @@ from order_book_simulator.common.models import (
     OrderStatus,
 )
 from order_book_simulator.database.connection import get_db
-from order_book_simulator.database.queries import get_stock_by_ticker
+from order_book_simulator.database.queries import (
+    get_order_by_id,
+    get_orders,
+    get_stock_by_ticker,
+)
 from order_book_simulator.gateway.app_state import app_state
 from order_book_simulator.gateway.validation import (
     canonicalize_price,
@@ -23,6 +27,82 @@ from order_book_simulator.gateway.validation import (
 )
 
 order_book_router = APIRouter()
+
+
+@order_book_router.get("/orders")
+async def list_orders(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    user_id: str | None = None,
+    ticker: str | None = None,
+    status: OrderStatus | None = None,
+) -> dict[str, Any]:
+    """List persisted orders newest-first with optional filters.
+
+    Args:
+        db: Database session.
+        limit: Maximum number of orders to return (1..1000).
+        user_id: Optional user UUID string filter.
+        ticker: Optional stock ticker symbol filter (case-insensitive).
+        status: Optional OrderStatus filter.
+
+    Returns:
+        A dictionary containing timestamp, orders, and count.
+    """
+    parsed_user_id: UUID | None = None
+    if user_id is not None:
+        try:
+            parsed_user_id = UUID(user_id)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="user_id must be a valid UUID",
+            ) from exc
+
+    stock_id: UUID | None = None
+    if ticker is not None:
+        stock = await app_state.get_or_load_stock(
+            ticker, db, loader=get_stock_by_ticker
+        )
+        if not stock:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Stock ticker {ticker} not found",
+            )
+        stock_id = stock.id
+
+    orders = await get_orders(
+        db,
+        limit=limit,
+        user_id=parsed_user_id,
+        stock_id=stock_id,
+        status=status,
+    )
+    return {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "orders": orders,
+        "count": len(orders),
+    }
+
+
+@order_book_router.get("/orders/{order_id}")
+async def get_order(
+    order_id: UUID,
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> dict[str, Any]:
+    """Fetch persisted details for a single order.
+
+    Args:
+        order_id: The order UUID to look up.
+        db: Database session.
+
+    Returns:
+        The persisted order details dictionary.
+    """
+    order = await get_order_by_id(order_id, db)
+    if order is None:
+        raise HTTPException(status_code=404, detail=f"Order {order_id} not found")
+    return order
 
 
 @order_book_router.delete("/orders/{order_id}")
