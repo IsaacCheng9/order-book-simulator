@@ -1,14 +1,16 @@
 import asyncio
+import collections
 import contextlib
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from decimal import InvalidOperation
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
+import aiokafka.errors as kafka_errors
 import orjson
 from aiokafka import (
     AIOKafkaConsumer,
@@ -17,6 +19,10 @@ from aiokafka import (
     ConsumerRecord,
     TopicPartition,
 )
+from aiokafka.consumer.group_coordinator import GroupCoordinator
+from aiokafka.protocol.commit import OffsetCommitRequest
+from aiokafka.structs import OffsetAndMetadata
+from aiokafka.util import commit_structure_validate
 from redis.asyncio import Redis
 
 from order_book_simulator.common.cache import order_book_cache
@@ -47,6 +53,7 @@ from order_book_simulator.multicast.multicast_publisher import MulticastPublishe
 logger = logging.getLogger(__name__)
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MAX_REPLAY_REBALANCE_ATTEMPTS = 3
+MAX_COMMIT_ATTEMPTS = 10
 CACHE_SYNC_DRAIN_TIMEOUT_SECONDS = 5.0
 ASSIGNMENT_WAIT_TIMEOUT_SECONDS = 2.0
 
@@ -258,6 +265,234 @@ class OrderConsumer:
             self._revoked_commit_tasks.add(commit_task)
             commit_task.cancel()
 
+    def _can_commit_bound_to_coordinator(self, coordinator: Any) -> bool:
+        """Return True when consumer has a real aiokafka GroupCoordinator."""
+        if self.consumer is None or not isinstance(coordinator, GroupCoordinator):
+            return False
+        subscription_state = getattr(self.consumer, "_subscription", None) or getattr(
+            coordinator, "_subscription", None
+        )
+        if subscription_state is None:
+            return False
+        return (
+            hasattr(coordinator, "group_id")
+            and hasattr(coordinator, "generation")
+            and hasattr(coordinator, "member_id")
+            and hasattr(coordinator, "_commit_lock")
+            and callable(getattr(coordinator, "ensure_coordinator_known", None))
+            and callable(getattr(coordinator, "_send_req", None))
+        )
+
+    async def _send_bound_offset_commit(
+        self,
+        coordinator: GroupCoordinator,
+        captured_coord_gen: int,
+        captured_member_id: str,
+        resolved_offsets: dict[TopicPartition, OffsetAndMetadata],
+        topics_payload: list[tuple[str, list[tuple[int, int, str]]]],
+    ) -> None:
+        """Send one OffsetCommitRequest bound to a captured group identity.
+
+        Args:
+            coordinator: Real aiokafka group coordinator.
+            captured_coord_gen: Positive Kafka coordinator generation captured
+                before starting the commit.
+            captured_member_id: Non-empty Kafka consumer member ID captured
+                before starting the commit.
+            resolved_offsets: Partition-to-offset metadata mapping being
+                committed.
+            topics_payload: Pre-grouped OffsetCommitRequest topic payload.
+
+        Raises:
+            aiokafka.errors.KafkaError: On broker or per-partition commit
+                errors matching GroupCoordinator._do_commit_offsets semantics.
+        """
+        request = OffsetCommitRequest(
+            coordinator.group_id,
+            captured_coord_gen,
+            captured_member_id,
+            OffsetCommitRequest.DEFAULT_RETENTION_TIME,
+            topics_payload,
+        )
+        response = await coordinator._send_req(request)
+
+        errored: dict[TopicPartition, Exception] = {}
+        unauthorized_topics: set[str] = set()
+        for topic, partitions in response.topics:
+            for partition, error_code in partitions:
+                tp = TopicPartition(topic, partition)
+                error_type = kafka_errors.for_code(error_code)
+                if error_type is kafka_errors.NoError:
+                    logger.debug(
+                        "Committed offset %s for partition %s",
+                        resolved_offsets.get(tp),
+                        tp,
+                    )
+                elif error_type is kafka_errors.GroupAuthorizationFailedError:
+                    errored[tp] = error_type(coordinator.group_id)
+                elif error_type is kafka_errors.TopicAuthorizationFailedError:
+                    unauthorized_topics.add(topic)
+                elif error_type in (
+                    kafka_errors.OffsetMetadataTooLargeError,
+                    kafka_errors.InvalidCommitOffsetSizeError,
+                    kafka_errors.GroupLoadInProgressError,
+                ):
+                    errored[tp] = error_type()
+                elif error_type in (
+                    kafka_errors.GroupCoordinatorNotAvailableError,
+                    kafka_errors.NotCoordinatorForGroupError,
+                    kafka_errors.RequestTimedOutError,
+                ):
+                    coordinator.coordinator_dead()
+                    errored[tp] = error_type()
+                elif error_type in (
+                    kafka_errors.UnknownMemberIdError,
+                    kafka_errors.IllegalGenerationError,
+                    kafka_errors.RebalanceInProgressError,
+                ):
+                    error = error_type(coordinator.group_id)
+                    same_identity = (
+                        coordinator.generation == captured_coord_gen
+                        and coordinator.member_id == captured_member_id
+                    )
+                    if same_identity:
+                        if error_type is kafka_errors.RebalanceInProgressError:
+                            coordinator.request_rejoin()
+                        else:
+                            coordinator.reset_generation()
+                    errored[tp] = error
+                else:
+                    errored[tp] = error_type()
+
+        if errored:
+            raise next(iter(errored.values()))
+        if unauthorized_topics:
+            raise kafka_errors.TopicAuthorizationFailedError(unauthorized_topics)
+
+    async def _commit_offsets_bound(
+        self,
+        coordinator: GroupCoordinator,
+        target_generation: int,
+        offsets: dict[TopicPartition, int] | None = None,
+    ) -> bool:
+        """Commit offsets directly through coordinator bound to one identity.
+
+        Avoids aiokafka's shielded retry loop reading mutable generation and
+        member_id after heartbeat invalidation (which would emit an unfenced
+        OffsetCommitRequest with generation=-1 and member_id='').
+
+        Args:
+            coordinator: Real aiokafka group coordinator.
+            target_generation: Local rebalance generation that must remain
+                active across all retry attempts.
+            offsets: Optional explicit partition-to-offset mapping.
+
+        Returns:
+            True if the commit succeeded while ownership and coordinator
+            identity remained unchanged, or False if ownership was lost.
+        """
+        if self.consumer is None or not self._is_generation_active(target_generation):
+            return False
+
+        captured_coord_gen = coordinator.generation
+        captured_member_id = coordinator.member_id
+        if (
+            not isinstance(captured_coord_gen, int)
+            or isinstance(captured_coord_gen, bool)
+            or captured_coord_gen <= 0
+            or not isinstance(captured_member_id, str)
+            or captured_member_id == ""
+        ):
+            return False
+
+        subscription_state = getattr(self.consumer, "_subscription", None) or getattr(
+            coordinator, "_subscription", None
+        )
+        subscription = (
+            getattr(subscription_state, "subscription", None)
+            if subscription_state is not None
+            else None
+        )
+        if subscription is None:
+            raise kafka_errors.IllegalStateError("Not subscribed to any topics")
+        assignment = subscription.assignment
+        if assignment is None:
+            raise kafka_errors.IllegalStateError("No partitions assigned")
+
+        if offsets is None:
+            resolved_offsets: dict[TopicPartition, OffsetAndMetadata] = (
+                assignment.all_consumed_offsets()
+            )
+        else:
+            resolved_offsets = commit_structure_validate(
+                cast(
+                    dict[TopicPartition, int | tuple[int, str] | OffsetAndMetadata],
+                    offsets,
+                )
+            )
+            for tp in resolved_offsets:
+                if tp not in assignment.tps:
+                    raise kafka_errors.IllegalStateError(
+                        f"Partition {tp} is not assigned"
+                    )
+
+        def _still_owns_commit_identity() -> bool:
+            return (
+                self._is_generation_active(target_generation)
+                and coordinator.generation == captured_coord_gen
+                and coordinator.member_id == captured_member_id
+            )
+
+        if not resolved_offsets:
+            return _still_owns_commit_identity()
+
+        offset_data: dict[str, list[tuple[int, int, str]]] = collections.defaultdict(
+            list
+        )
+        for tp, offset_meta in resolved_offsets.items():
+            offset_data[tp.topic].append(
+                (tp.partition, offset_meta.offset, offset_meta.metadata)
+            )
+        topics_payload = list(offset_data.items())
+
+        retry_backoff_seconds = getattr(coordinator, "_retry_backoff_ms", 100) / 1000
+        for attempt in range(1, MAX_COMMIT_ATTEMPTS + 1):
+            if not _still_owns_commit_identity():
+                return False
+            try:
+                await coordinator.ensure_coordinator_known()
+                if not _still_owns_commit_identity():
+                    return False
+                async with coordinator._commit_lock:
+                    if not _still_owns_commit_identity():
+                        return False
+                    await self._send_bound_offset_commit(
+                        coordinator,
+                        captured_coord_gen,
+                        captured_member_id,
+                        resolved_offsets,
+                        topics_payload,
+                    )
+            except (
+                kafka_errors.UnknownMemberIdError,
+                kafka_errors.IllegalGenerationError,
+                kafka_errors.RebalanceInProgressError,
+                kafka_errors.CommitFailedError,
+            ):
+                return False
+            except kafka_errors.KafkaError as err:
+                if not _still_owns_commit_identity():
+                    return False
+                if not getattr(err, "retriable", False) or (
+                    attempt == MAX_COMMIT_ATTEMPTS
+                ):
+                    raise
+                await asyncio.sleep(retry_backoff_seconds)
+            else:
+                return _still_owns_commit_identity()
+
+        return False
+
     async def _commit_in_generation(
         self,
         target_generation: int,
@@ -267,7 +502,10 @@ class OrderConsumer:
 
         Tracks the in-flight commit inside ``_active_work_idle`` and
         ``_active_commit_task`` so partition revocation cancels and drains any
-        retriable commit backoff before Kafka joins a newer generation.
+        retriable commit backoff before Kafka joins a newer generation. When
+        backed by a real aiokafka ``GroupCoordinator``, binds every commit
+        request strictly to the captured ``(generation, member_id)`` instead of
+        delegating to aiokafka's shielded retry loop.
 
         Args:
             target_generation: Local rebalance generation that must remain
@@ -292,15 +530,33 @@ class OrderConsumer:
             self._active_work_idle.clear()
             self._active_work_task = current_task
 
-        commit_coro = (
-            self.consumer.commit(offsets)
-            if offsets is not None
-            else self.consumer.commit()
-        )
+        coordinator = getattr(self.consumer, "_coordinator", None)
+        bound_commit = isinstance(
+            coordinator, GroupCoordinator
+        ) and self._can_commit_bound_to_coordinator(coordinator)
+        if bound_commit and isinstance(coordinator, GroupCoordinator):
+            commit_coro: Coroutine[Any, Any, Any] = self._commit_offsets_bound(
+                coordinator,
+                target_generation,
+                offsets,
+            )
+        else:
+            commit_coro = (
+                self.consumer.commit(offsets)
+                if offsets is not None
+                else self.consumer.commit()
+            )
         commit_task: asyncio.Task[Any] = asyncio.create_task(commit_coro)
         self._active_commit_task = commit_task
         try:
-            await commit_task
+            commit_result = await commit_task
+        except (
+            kafka_errors.UnknownMemberIdError,
+            kafka_errors.IllegalGenerationError,
+            kafka_errors.RebalanceInProgressError,
+            kafka_errors.CommitFailedError,
+        ):
+            return False
         except asyncio.CancelledError:
             revoked = commit_task in self._revoked_commit_tasks
             if not commit_task.done():
@@ -319,6 +575,8 @@ class OrderConsumer:
                 self._active_work_task = None
                 self._active_work_idle.set()
 
+        if bound_commit:
+            return bool(commit_result) and self._is_generation_active(target_generation)
         return self._is_generation_active(target_generation)
 
     async def _drain_active_work(self) -> None:

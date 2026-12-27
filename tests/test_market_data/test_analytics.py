@@ -1431,6 +1431,38 @@ assert(count_cmd(calls, 'XADD') == 0, 'stale fence must issue zero XADD')
 assert(count_cmd(calls, 'SET') == 0, 'stale fence must issue zero SET')
 assert(state.kv['matcher:fence:s1'] == '2')
 assert(#state.streams['market_data_trades:s1'] == 3)
+
+-- 6. Existing non-migrated trade with SAME raw ID (4000-0) and no
+--    legacy_source_id must NOT suppress migration of legacy trade 4000-0.
+state.streams['market_data_trades:s1'][4] = {
+    '4000-0',
+    {'trade_notional', '3120.00', 'trade_volume', '30', 'sequence_number', '6'},
+}
+redis, calls = make_redis(state)
+KEYS = {'market_data_trades:s1', 'matcher:fence:s1'}
+ARGV = {
+    '2', '1000-0', '4000-0', '4000', '0', '0', '0', '3',
+    'trade_notional', '1000.00', 'trade_volume', '10', 'legacy_source_id', '4000-0',
+}
+assert(migrate_fn() == 1, 'same-id non-migrated trade must still migrate')
+assert(count_cmd(calls, 'XADD') == 1, 'must XADD migrated trade via *')
+assert(#state.streams['market_data_trades:s1'] == 5)
+local same_ms_entry = state.streams['market_data_trades:s1'][5]
+assert(same_ms_entry[1] ~= '4000-0', 'same-id fallback must use * id')
+assert(get_field(same_ms_entry, 'legacy_source_id') == '4000-0')
+assert(get_field(same_ms_entry, 'event_time_ms') == '4000')
+assert(get_field(same_ms_entry, 'sequence_number') == '6')
+
+-- 7. Subsequent migration of 4000-0 skips XADD because legacy_source_id matches.
+redis, calls = make_redis(state)
+KEYS = {'market_data_trades:s1', 'matcher:fence:s1'}
+ARGV = {
+    '2', '1000-0', '4000-0', '4000', '0', '0', '0', '3',
+    'trade_notional', '1000.00', 'trade_volume', '10', 'legacy_source_id', '4000-0',
+}
+assert(migrate_fn() == 1)
+assert(count_cmd(calls, 'XADD') == 0, 'legacy_source_id match must skip XADD')
+assert(#state.streams['market_data_trades:s1'] == 5)
 """
     proc = subprocess.run(
         ["luajit", "-", _MIGRATE_LEGACY_TRADE_LUA],
@@ -1675,4 +1707,96 @@ async def test_pre_migration_stale_fence_aborts_without_xadd_or_caching():
     )
     assert (
         len(await fake_redis.xrange(f"market_data:{stock_id}", min="-", max="+")) == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_ms_legacy_and_new_trade_survive_migration_and_1500_depth_updates():
+    """Migrate same-ms legacy trade despite a shared raw <ms>-0 trade ID."""
+    stock_id = uuid4()
+    fake_redis = _RangeAwareStreamRedis()
+    analytics = MarketDataAnalytics(fake_redis)  # pyrefly: ignore[bad-argument-type]
+
+    trade_at = datetime.now(UTC) - timedelta(seconds=5)
+    same_ms = int(trade_at.timestamp() * 1000)
+    shared_id = f"{same_ms}-0"
+
+    # Legacy trade (10 @ 100) in market_data:{stock_id}.
+    await fake_redis.xadd(
+        f"market_data:{stock_id}",
+        {
+            "timestamp": trade_at.isoformat(),
+            "last_trade_price": "100.00",
+            "last_trade_quantity": "10",
+        },
+        id=shared_id,
+    )
+
+    # Independent new trade (30 @ 104) in market_data_trades:{stock_id}
+    # sharing the exact same raw <ms>-0 stream ID without legacy_source_id.
+    await fake_redis.xadd(
+        f"market_data_trades:{stock_id}",
+        {
+            "timestamp": trade_at.isoformat(),
+            "trade_notional": "3120.00",
+            "trade_volume": "30",
+            "last_trade_price": "104.00",
+            "last_trade_quantity": "30",
+            "sequence_number": "1",
+        },
+        id=shared_id,
+    )
+
+    # 1,500 depth-only updates trigger migration and evict the legacy entry
+    # from the 1,000-entry market_data:{stock_id} window.
+    for seq in range(2, 1502):
+        await analytics.record_state_from_order_book(
+            stock_id=stock_id,
+            last_trade_price=Decimal("104.00"),
+            last_trade_quantity=Decimal(30),
+            trades=[],
+            sequence_number=seq,
+            best_bid=Decimal("103.50"),
+            best_ask=Decimal("104.50"),
+            bid_depth=Decimal(10),
+            ask_depth=Decimal(10),
+        )
+
+    depth_entries = await fake_redis.xrange(f"market_data:{stock_id}", min="-", max="+")
+    assert all(entry_id != shared_id for entry_id, _ in depth_entries)
+
+    trade_entries = await fake_redis.xrange(
+        f"market_data_trades:{stock_id}", min="-", max="+"
+    )
+    assert len(trade_entries) == 2
+    assert trade_entries[0][0] == shared_id
+    migrated_id, migrated_fields = trade_entries[1]
+    assert migrated_id != shared_id
+    assert migrated_fields["legacy_source_id"] == shared_id
+    assert migrated_fields["event_time_ms"] == str(same_ms)
+
+    # Combined VWAP: (100 * 10 + 104 * 30) / 40 = 103 (not 104).
+    assert await analytics.get_vwap(stock_id, window=timedelta(minutes=1)) == Decimal(
+        103
+    )
+
+    # Fresh analytics instance after restart stays idempotent on source ID.
+    restarted = MarketDataAnalytics(fake_redis)  # pyrefly: ignore[bad-argument-type]
+    await restarted.record_state_from_order_book(
+        stock_id=stock_id,
+        last_trade_price=Decimal("104.00"),
+        last_trade_quantity=Decimal(30),
+        trades=[],
+        sequence_number=1502,
+        best_bid=Decimal("103.50"),
+        best_ask=Decimal("104.50"),
+        bid_depth=Decimal(10),
+        ask_depth=Decimal(10),
+    )
+    assert (
+        len(await fake_redis.xrange(f"market_data_trades:{stock_id}", min="-", max="+"))
+        == 2
+    )
+    assert await restarted.get_vwap(stock_id, window=timedelta(minutes=1)) == Decimal(
+        103
     )

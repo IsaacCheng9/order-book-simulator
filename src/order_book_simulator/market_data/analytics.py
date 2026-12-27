@@ -133,9 +133,6 @@ end
 
 local existing = redis.call('XRANGE', trade_stream_key, min_trade_id, '+')
 for _, entry in ipairs(existing) do
-    if entry[1] == legacy_id then
-        return 1
-    end
     local fields = entry[2]
     if fields then
         for i = 1, #fields, 2 do
@@ -801,9 +798,7 @@ class MarketDataAnalytics:
             if fence_token > current_fence:
                 await self.redis.set(fence_key, fence_token)
 
-        for entry_id, existing_fields in existing_trade_entries:
-            if self._decode_stream_id(entry_id) == legacy_id:
-                return True
+        for _, existing_fields in existing_trade_entries:
             has_src, src_id = self._read_stream_field(
                 existing_fields, "legacy_source_id"
             )

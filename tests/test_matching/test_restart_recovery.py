@@ -10,10 +10,12 @@ from uuid import UUID, uuid4
 
 import orjson
 import pytest
-from aiokafka import ConsumerRecord, TopicPartition
+from aiokafka import AIOKafkaConsumer, ConsumerRecord, TopicPartition
 from aiokafka.consumer.group_coordinator import GroupCoordinator
 from aiokafka.consumer.subscription_state import SubscriptionState
-from aiokafka.errors import RequestTimedOutError
+from aiokafka.errors import IllegalGenerationError, RequestTimedOutError
+from aiokafka.protocol.commit import OffsetCommitRequest, OffsetCommitResponse_v2
+from aiokafka.protocol.group import HeartbeatRequest, HeartbeatResponse_v0
 
 from order_book_simulator.common.cache import order_book_cache
 from order_book_simulator.market_data.analytics import MarketDataAnalytics
@@ -4324,3 +4326,441 @@ async def test_revocation_during_fallback_acquire_fence_token_retries_cleanly(
     assert consumer._ownership_epoch == 2
     assert engine._ownership_epoch == 2
     on_ready.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_bound_commit_blocks_reset_generation_after_timeout_and_heartbeat_illegal_generation():
+    """Block OffsetCommit(-1, '') after timeout + IllegalGeneration heartbeat."""
+    loop = asyncio.get_running_loop()
+    tp = TopicPartition("orders", 0)
+    subscription = SubscriptionState()
+    subscription.subscribe(topics={"orders"})
+    subscription.assign_from_subscribed({tp})
+    subscription.seek(tp, 14)
+
+    sent_commits: list[tuple[int, str, list[Any]]] = []
+    first_timeout_fired = asyncio.Event()
+
+    class FakeKafkaClient:
+        async def coordinator_lookup(self, coord_type: Any, group_id: str) -> int:
+            del coord_type, group_id
+            return 0
+
+        async def ready(self, node_id: int, group: Any = None) -> bool:
+            del node_id, group
+            return True
+
+        async def force_metadata_update(self) -> None:
+            return None
+
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            del node_id, group
+            if isinstance(request, OffsetCommitRequest):
+                sent_commits.append(
+                    (
+                        request._consumer_group_generation_id,
+                        request._consumer_id,
+                        list(request._topics),
+                    )
+                )
+                first_timeout_fired.set()
+                raise RequestTimedOutError()
+            if isinstance(request, HeartbeatRequest):
+                return HeartbeatResponse_v0(IllegalGenerationError.errno)
+            raise AssertionError(f"Unexpected Kafka request: {request!r}")
+
+    coordinator = object.__new__(GroupCoordinator)
+    coordinator._client = FakeKafkaClient()
+    coordinator._subscription = subscription
+    coordinator.group_id = "matching-engine"
+    coordinator.generation = 1
+    coordinator.member_id = "one"
+    coordinator.coordinator_id = 0
+    coordinator._rejoin_needed_fut = loop.create_future()
+    coordinator._coordinator_dead_fut = loop.create_future()
+    coordinator._closing = loop.create_future()
+    coordinator._coordinator_lookup_lock = asyncio.Lock()
+    coordinator._commit_lock = asyncio.Lock()
+    coordinator._retry_backoff_ms = 50
+
+    raw_consumer = object.__new__(AIOKafkaConsumer)
+    raw_consumer._group_id = "matching-engine"
+    raw_consumer._subscription = subscription
+    raw_consumer._coordinator = coordinator
+
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    consumer = OrderConsumer(matching_engine=engine)
+    consumer.consumer = raw_consumer
+    consumer._assignment_ready = True
+    target_generation = consumer._rebalance_generation
+
+    commit_task = asyncio.create_task(consumer._commit_in_generation(target_generation))
+    await asyncio.wait_for(first_timeout_fired.wait(), timeout=2.0)
+
+    # Simulate background heartbeat receiving IllegalGenerationError during
+    # retry backoff, before on_partitions_revoked runs.
+    await coordinator.ensure_coordinator_known()
+    assert await coordinator._do_heartbeat() is False
+    assert coordinator.generation == -1
+    assert coordinator.member_id == ""
+    assert subscription.reassignment_in_progress is False
+
+    committed = await asyncio.wait_for(commit_task, timeout=2.0)
+    assert committed is False
+    assert sent_commits == [(1, "one", [("orders", [(0, 14, "")])])]
+    assert all(gen != -1 and member_id != "" for gen, member_id, _ in sent_commits)
+
+    # Transient timeout while ownership stays valid retries and succeeds.
+    retry_commits: list[tuple[int, str, list[Any]]] = []
+    attempts = 0
+
+    class TransientTimeoutClient(FakeKafkaClient):
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            nonlocal attempts
+            del node_id, group
+            assert isinstance(request, OffsetCommitRequest)
+            retry_commits.append(
+                (
+                    request._consumer_group_generation_id,
+                    request._consumer_id,
+                    list(request._topics),
+                )
+            )
+            attempts += 1
+            if attempts == 1:
+                raise RequestTimedOutError()
+            return OffsetCommitResponse_v2([("orders", [(0, 0)])])
+
+    coordinator._client = TransientTimeoutClient()
+    coordinator.generation = 2
+    coordinator.member_id = "two"
+    coordinator.coordinator_id = 0
+    coordinator._rejoin_needed_fut = loop.create_future()
+    coordinator._coordinator_dead_fut = loop.create_future()
+    coordinator._retry_backoff_ms = 5
+
+    assert await consumer._commit_in_generation(target_generation) is True
+    assert await consumer._commit_in_generation(target_generation, {tp: 14}) is True
+    assert retry_commits == [
+        (2, "two", [("orders", [(0, 14, "")])]),
+        (2, "two", [("orders", [(0, 14, "")])]),
+        (2, "two", [("orders", [(0, 14, "")])]),
+    ]
+
+    # Broker IllegalGenerationError in OffsetCommitResponse resets generation
+    # and returns False without retrying.
+    illegal_commits: list[tuple[int, str]] = []
+
+    class IllegalGenCommitClient(FakeKafkaClient):
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            del node_id, group
+            assert isinstance(request, OffsetCommitRequest)
+            illegal_commits.append(
+                (request._consumer_group_generation_id, request._consumer_id)
+            )
+            return OffsetCommitResponse_v2(
+                [("orders", [(0, IllegalGenerationError.errno)])]
+            )
+
+    coordinator._client = IllegalGenCommitClient()
+    coordinator.generation = 3
+    coordinator.member_id = "three"
+    coordinator.coordinator_id = 0
+    coordinator._rejoin_needed_fut = loop.create_future()
+    coordinator._coordinator_dead_fut = loop.create_future()
+
+    assert await consumer._commit_in_generation(target_generation) is False
+    assert illegal_commits == [(3, "three")]
+    assert coordinator.generation == -1
+    assert coordinator.member_id == ""
+
+
+@pytest.mark.asyncio
+async def test_positive_generation_coordinator_need_rejoin_fails_closed_without_incr(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Fail closed via need_rejoin() while coordinator generation stays > 0."""
+    loop = asyncio.get_running_loop()
+    tp = TopicPartition("orders", 0)
+    subscription = SubscriptionState()
+    subscription.subscribe(topics={"orders"})
+    subscription.assign_from_subscribed({tp})
+
+    coordinator = object.__new__(GroupCoordinator)
+    coordinator._subscription = subscription
+    coordinator.generation = 1
+    coordinator.member_id = "member-1"
+    coordinator._rejoin_needed_fut = loop.create_future()
+
+    incr_spy = AsyncMock(
+        side_effect=AssertionError("Pending rejoin must not call Redis INCR")
+    )
+    monkeypatch.setattr(order_book_cache, "acquire_fence_token", incr_spy)
+
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    consumer = OrderConsumer(matching_engine=engine)
+    consumer.consumer = cast(
+        Any,
+        SimpleNamespace(
+            _coordinator=coordinator,
+            _subscription=subscription,
+        ),
+    )
+    consumer._assignment_ready = True
+    target_gen = consumer._rebalance_generation
+
+    assert consumer._is_assignment_ready() is True
+    assert consumer._is_generation_active(target_gen) is True
+    assert await consumer._ensure_assignment_epoch(target_gen) == 1
+    incr_spy.assert_not_awaited()
+
+    # Keep generation positive (> 0) and reassignment_in_progress False while
+    # marking a group rejoin pending on the real GroupCoordinator.
+    coordinator.request_rejoin()
+    assert coordinator.generation == 1
+    assert subscription.reassignment_in_progress is False
+    assert coordinator.need_rejoin(subscription.subscription) is True
+
+    assert consumer._is_assignment_ready() is False
+    assert consumer._is_generation_active(target_gen) is False
+    assert await consumer._ensure_assignment_epoch(target_gen) is None
+    incr_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ownership_loss_suppresses_rejected_order_market_data_publish(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Raise FencedWriteError and skip market-data publish on rejected order."""
+    loop = asyncio.get_running_loop()
+    stock_id = uuid4()
+    tp = TopicPartition("orders", 0)
+    subscription = SubscriptionState()
+    subscription.subscribe(topics={"orders"})
+    subscription.assign_from_subscribed({tp})
+
+    coordinator = object.__new__(GroupCoordinator)
+    coordinator._subscription = subscription
+    coordinator.generation = 1
+    coordinator.member_id = "member-1"
+    coordinator._rejoin_needed_fut = loop.create_future()
+
+    producer = AsyncMock()
+    engine = MatchingEngine(producer, MarketDataAnalytics(order_book_cache.redis))
+    consumer = OrderConsumer(matching_engine=engine)
+    consumer.consumer = cast(
+        Any,
+        SimpleNamespace(
+            _coordinator=coordinator,
+            _subscription=subscription,
+        ),
+    )
+    consumer._assignment_ready = True
+    target_gen = consumer._rebalance_generation
+
+    original_process_order = engine.process_order
+
+    async def process_order_losing_ownership(
+        order_message: dict[str, Any],
+        *,
+        publish: bool = True,
+        should_continue: Any = None,
+    ) -> None:
+        try:
+            await original_process_order(
+                order_message,
+                publish=publish,
+                should_continue=should_continue,
+            )
+        except Exception:
+            coordinator.reset_generation()
+            raise
+
+    monkeypatch.setattr(engine, "process_order", process_order_losing_ownership)
+
+    # Unsupported STOP order triggers real OrderRejectionError in OrderBook.
+    payload = {
+        "type": "order",
+        "schema_version": 2,
+        "id": str(uuid4()),
+        "stock_id": str(stock_id),
+        "ticker": "AAPL",
+        "side": "BUY",
+        "order_type": "STOP",
+        "time_in_force": "GTC",
+        "price": "100.00",
+        "quantity": "10",
+        "gateway_received_at": datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC).isoformat(),
+    }
+    record = ConsumerRecord(
+        topic="orders",
+        partition=0,
+        offset=0,
+        timestamp=0,
+        timestamp_type=0,
+        key=None,
+        value=orjson.dumps(payload),
+        checksum=None,
+        serialized_key_size=-1,
+        serialized_value_size=-1,
+        headers=(),
+    )
+
+    with pytest.raises(
+        FencedWriteError,
+        match="Partition ownership lost before publishing rejected order",
+    ):
+        await consumer._process_message(
+            record,
+            should_continue=lambda: consumer._is_generation_active(target_gen),
+        )
+
+    assert consumer._is_generation_active(target_gen) is False
+    producer.send_and_wait.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_replay_getmany_timeout_with_valid_ownership_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Fail closed when replay getmany times out while ownership stays valid."""
+    stock_id = uuid4()
+    cluster = InMemoryKafkaCluster()
+    cluster.append(
+        {
+            "type": "order",
+            "id": str(uuid4()),
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "price": "100.00",
+            "quantity": "10",
+            "gateway_received_at": datetime(
+                2026, 7, 26, 12, 0, 0, tzinfo=UTC
+            ).isoformat(),
+        }
+    )
+    cluster.committed_offset = 1
+    getmany_calls = 0
+
+    class HangingReplayGetmanyConsumer(ReplayableKafkaConsumer):
+        async def getmany(self, *partitions, timeout_ms=0, max_records=None):
+            nonlocal getmany_calls
+            del partitions, timeout_ms, max_records
+            getmany_calls += 1
+            await asyncio.get_running_loop().create_future()
+            return {}
+
+    HangingReplayGetmanyConsumer.cluster = cluster
+    HangingReplayGetmanyConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", HangingReplayGetmanyConsumer
+    )
+
+    on_ready = AsyncMock()
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    consumer = OrderConsumer(
+        matching_engine=engine,
+        on_ready=on_ready,
+        assignment_wait_timeout_seconds=0.01,
+    )
+
+    with pytest.raises(
+        RuntimeError, match="Startup replay stalled before reaching committed offset"
+    ):
+        await consumer.start()
+
+    assert getmany_calls == 5
+    on_ready.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_lost_ownership_at_entry_blocks_sync_cancel_and_process_without_mutations(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Abort sync, cancel, and process on entry when ownership is lost."""
+    stock_id = uuid4()
+    resting_order_id = str(uuid4())
+    new_order_id = str(uuid4())
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+
+    producer = AsyncMock()
+    analytics = MarketDataAnalytics(order_book_cache.redis)
+    multicast = MagicMock(spec=MulticastPublisher)
+    engine = MatchingEngine(
+        producer,
+        analytics,
+        multicast_publisher=cast(MulticastPublisher, multicast),
+    )
+
+    await engine.process_order(
+        {
+            "id": resting_order_id,
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "price": "100.00",
+            "quantity": "10",
+            "gateway_received_at": base.isoformat(),
+        },
+        publish=False,
+    )
+
+    replace_spy = AsyncMock(wraps=order_book_cache.replace_order_book_and_deltas)
+    store_spy = AsyncMock(wraps=order_book_cache.store_order_book_and_deltas)
+    publish_deltas_spy = AsyncMock(wraps=order_book_cache.publish_deltas)
+    analytics_spy = AsyncMock(wraps=analytics.record_state_from_order_book)
+    monkeypatch.setattr(order_book_cache, "replace_order_book_and_deltas", replace_spy)
+    monkeypatch.setattr(order_book_cache, "store_order_book_and_deltas", store_spy)
+    monkeypatch.setattr(order_book_cache, "publish_deltas", publish_deltas_spy)
+    monkeypatch.setattr(analytics, "record_state_from_order_book", analytics_spy)
+
+    lost = lambda: False
+
+    # 1. sync_state_to_cache returns False at entry before any Redis write.
+    assert await engine.sync_state_to_cache(should_continue=lost) is False
+
+    # 2. cancel_order raises FencedWriteError on entry without mutating book.
+    with pytest.raises(
+        FencedWriteError, match="Partition ownership lost before cancelling order"
+    ):
+        await engine.cancel_order(
+            {
+                "type": "cancel",
+                "order_id": resting_order_id,
+                "stock_id": str(stock_id),
+                "ticker": "AAPL",
+                "cancelled_at": (base + timedelta(seconds=1)).isoformat(),
+            },
+            should_continue=lost,
+        )
+    assert UUID(resting_order_id) in engine.order_books[stock_id].order_id_to_order
+
+    # 3. process_order raises FencedWriteError on entry without mutating book.
+    with pytest.raises(
+        FencedWriteError, match="Partition ownership lost before processing order"
+    ):
+        await engine.process_order(
+            {
+                "id": new_order_id,
+                "stock_id": str(stock_id),
+                "ticker": "AAPL",
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": "101.00",
+                "quantity": "5",
+                "gateway_received_at": (base + timedelta(seconds=2)).isoformat(),
+            },
+            should_continue=lost,
+        )
+    assert UUID(new_order_id) not in engine.order_books[stock_id].processed_order_ids
+
+    replace_spy.assert_not_awaited()
+    store_spy.assert_not_awaited()
+    publish_deltas_spy.assert_not_awaited()
+    analytics_spy.assert_not_awaited()
+    multicast.seed_sequence.assert_not_called()
+    multicast.send.assert_not_called()
+    producer.send_and_wait.assert_not_awaited()
