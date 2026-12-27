@@ -14,8 +14,8 @@ from order_book_simulator.common.events import (
 )
 from order_book_simulator.database.connection import AsyncSessionLocal
 from order_book_simulator.market_data.persistence import (
-    persist_order,
-    persist_trades,
+    persist_orders,
+    persist_trades_batch,
 )
 
 logger = logging.getLogger(__name__)
@@ -106,25 +106,40 @@ class MarketDataDBConsumer:
         logger.debug(f"Flushed batch of {len(batch)} market data entries to Postgres")
 
     async def _persist_batch(self, batch: list[dict[str, Any]]) -> None:
+        all_order_updates: list[dict[str, Any]] = []
+        all_trades: list[tuple[UUID, dict[str, Any]]] = []
+        for data in batch:
+            raw_stock_id = data["stock_id"]
+            stock_id = (
+                raw_stock_id
+                if isinstance(raw_stock_id, UUID)
+                else UUID(str(raw_stock_id))
+            )
+            order_updates = data.get("order_updates")
+            if order_updates:
+                all_order_updates.extend(order_updates)
+            trades = data.get("trades")
+            if trades:
+                for trade in trades:
+                    all_trades.append((stock_id, trade))
+
+        if not all_order_updates and not all_trades:
+            return
+
         async with AsyncSessionLocal() as session, session.begin():
-            persisted_order_ids: set[UUID] = set()
-            for data in batch:
-                raw_stock_id = data["stock_id"]
-                stock_id = (
-                    raw_stock_id
-                    if isinstance(raw_stock_id, UUID)
-                    else UUID(str(raw_stock_id))
+            # Upsert all canonical orders strictly before inserting trades so
+            # foreign-key constraints hold across single and chunked sweeps.
+            persisted_order_ids = (
+                await persist_orders(all_order_updates, session)
+                if all_order_updates
+                else set()
+            )
+            if all_trades:
+                await persist_trades_batch(
+                    all_trades,
+                    session,
+                    known_order_ids=persisted_order_ids,
                 )
-                for order_update in data.get("order_updates") or []:
-                    await persist_order(order_update, session)
-                    persisted_order_ids.add(UUID(str(order_update["id"])))
-                if data.get("trades"):
-                    await persist_trades(
-                        stock_id,
-                        data["trades"],
-                        session,
-                        known_order_ids=persisted_order_ids,
-                    )
 
     async def _commit_offsets(self, offsets: dict[TopicPartition, int]) -> None:
         if not offsets or self.consumer is None:

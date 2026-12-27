@@ -71,6 +71,7 @@ CREATE TABLE market_snapshot (
 -- Indexes for performance optimization
 CREATE INDEX idx_orders_user_stock ON order_(user_id, stock_id);
 CREATE INDEX idx_trades_stock ON trade(stock_id);
+CREATE INDEX IF NOT EXISTS idx_trades_stock_time ON trade(stock_id, trade_time DESC);
 CREATE INDEX idx_market_snapshot_stock_time ON market_snapshot(stock_id, timestamp);
 CREATE INDEX idx_orders_status ON order_(status);
 CREATE INDEX idx_trades_time ON trade(trade_time);
