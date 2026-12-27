@@ -411,15 +411,21 @@ async def test_close_all_sends_close_code_and_reason_when_provided():
 async def test_redis_pubsub_drop_disconnects_connected_clients_with_1011(
     monkeypatch,
 ):
-    """Disconnect active clients with code 1011 on Redis Pub/Sub interruption."""
+    """Disconnect pre-drop and mid-outage clients with code 1011 on recovery."""
     attempts = 0
     first_delta_sent = asyncio.Event()
+    ws_closed = asyncio.Event()
+    mid_outage_closed = asyncio.Event()
     recovered = asyncio.Event()
     isolated_manager = WebSocketConnectionManager()
     monkeypatch.setattr(ws_manager_module, "ws_manager", isolated_manager)
 
     ws = _mock_ws()
-    ws.close = AsyncMock()
+
+    async def close_initial(*, code: int, reason: str) -> None:
+        ws_closed.set()
+
+    ws.close = AsyncMock(side_effect=close_initial)
 
     async def record_send(message: dict) -> None:
         first_delta_sent.set()
@@ -427,13 +433,23 @@ async def test_redis_pubsub_drop_disconnects_connected_clients_with_1011(
     ws.send_json = AsyncMock(side_effect=record_send)
     isolated_manager.subscribe(ws, "AAPL")
 
+    ws_mid_outage = _mock_ws()
+
+    async def close_mid_outage(*, code: int, reason: str) -> None:
+        mid_outage_closed.set()
+
+    ws_mid_outage.close = AsyncMock(side_effect=close_mid_outage)
+
     class FakePubSub:
         def __init__(self, attempt: int) -> None:
             self.attempt = attempt
             self.sent_initial = False
 
         async def psubscribe(self, pattern: str) -> None:
-            return None
+            if self.attempt == 2:
+                # Subscribe a client during the outage window before Pub/Sub
+                # finishes re-subscribing; it must also be closed with 1011.
+                isolated_manager.subscribe(ws_mid_outage, "AAPL")
 
         async def get_message(self, **kwargs):
             if self.attempt == 1:
@@ -479,10 +495,16 @@ async def test_redis_pubsub_drop_disconnects_connected_clients_with_1011(
     )
     try:
         await asyncio.wait_for(recovered.wait(), timeout=1.0)
+        await asyncio.wait_for(ws_closed.wait(), timeout=1.0)
+        await asyncio.wait_for(mid_outage_closed.wait(), timeout=1.0)
         ws.send_json.assert_awaited_once_with(
             {"type": "deltas", "data": [{"sequence_number": 1}]}
         )
         ws.close.assert_awaited_once_with(
+            code=1011,
+            reason="Market data stream interrupted; reconnect to resync",
+        )
+        ws_mid_outage.close.assert_awaited_once_with(
             code=1011,
             reason="Market data stream interrupted; reconnect to resync",
         )
@@ -492,4 +514,155 @@ async def test_redis_pubsub_drop_disconnects_connected_clients_with_1011(
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        await isolated_manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_redis_pubsub_recovery_not_blocked_by_stalled_ws_close(monkeypatch):
+    """Reconnect Pub/Sub immediately even if a client close handshake hangs."""
+    attempts = 0
+    hung_close_started = asyncio.Event()
+    unblock_hung_close = asyncio.Event()
+    healthy_closed = asyncio.Event()
+    recovered = asyncio.Event()
+    isolated_manager = WebSocketConnectionManager()
+    monkeypatch.setattr(ws_manager_module, "ws_manager", isolated_manager)
+
+    ws_hung = _mock_ws()
+
+    async def stalled_close(*, code: int, reason: str) -> None:
+        hung_close_started.set()
+        await unblock_hung_close.wait()
+
+    ws_hung.close = AsyncMock(side_effect=stalled_close)
+
+    ws_healthy = _mock_ws()
+
+    async def fast_close(*, code: int, reason: str) -> None:
+        healthy_closed.set()
+
+    ws_healthy.close = AsyncMock(side_effect=fast_close)
+
+    isolated_manager.subscribe(ws_hung, "AAPL")
+    isolated_manager.subscribe(ws_healthy, "AAPL")
+
+    class FakePubSub:
+        def __init__(self, attempt: int) -> None:
+            self.attempt = attempt
+
+        async def psubscribe(self, pattern: str) -> None:
+            return None
+
+        async def get_message(self, **kwargs):
+            if self.attempt == 1:
+                raise RedisConnectionError("redis dropped")
+            recovered.set()
+            await asyncio.sleep(10)
+
+        async def punsubscribe(self, pattern: str) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    class FakeRedisClient:
+        def __init__(self, attempt: int) -> None:
+            self._pubsub = FakePubSub(attempt)
+
+        def pubsub(self):
+            return self._pubsub
+
+        async def aclose(self) -> None:
+            return None
+
+    def fake_from_url(url: str):
+        nonlocal attempts
+        attempts += 1
+        return FakeRedisClient(attempts)
+
+    monkeypatch.setattr(ws_manager_module.Redis, "from_url", fake_from_url)
+    app_state.redis_pubsub_healthy = False
+    app_state.redis_pubsub_error = None
+
+    task = asyncio.create_task(
+        redis_pubsub_delta_subscriber("redis://localhost:6379/0", reconnect_delay=0.01)
+    )
+    try:
+        # Subscriber must reconnect and resubscribe without waiting on ws_hung.
+        await asyncio.wait_for(recovered.wait(), timeout=1.0)
+        await asyncio.wait_for(hung_close_started.wait(), timeout=1.0)
+        await asyncio.wait_for(healthy_closed.wait(), timeout=1.0)
+        assert attempts == 2
+        assert app_state.redis_pubsub_healthy is True
+        assert isolated_manager.get_connection_count("AAPL") == 0
+        ws_healthy.close.assert_awaited_once_with(
+            code=STREAM_INTERRUPTED_CLOSE_CODE,
+            reason=STREAM_INTERRUPTED_CLOSE_REASON,
+        )
+        assert not unblock_hung_close.is_set()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await isolated_manager.close_all(background_close_timeout=0.05)
+        assert not isolated_manager._background_close_tasks
+
+
+@pytest.mark.asyncio
+async def test_redis_pubsub_unexpected_error_disconnects_clients_with_1011(
+    monkeypatch,
+):
+    """Disconnect clients in background when subscriber exits on unexpected error."""
+    ws_closed = asyncio.Event()
+    isolated_manager = WebSocketConnectionManager()
+    monkeypatch.setattr(ws_manager_module, "ws_manager", isolated_manager)
+
+    ws = _mock_ws()
+
+    async def close_socket(*, code: int, reason: str) -> None:
+        ws_closed.set()
+
+    ws.close = AsyncMock(side_effect=close_socket)
+    isolated_manager.subscribe(ws, "AAPL")
+
+    class FakePubSub:
+        async def psubscribe(self, pattern: str) -> None:
+            return None
+
+        async def get_message(self, **kwargs):
+            raise RuntimeError("unexpected subscriber crash")
+
+        async def punsubscribe(self, pattern: str) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    class FakeRedisClient:
+        def pubsub(self):
+            return FakePubSub()
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        ws_manager_module.Redis, "from_url", lambda _: FakeRedisClient()
+    )
+    app_state.redis_pubsub_healthy = False
+    app_state.redis_pubsub_error = None
+
+    try:
+        with pytest.raises(RuntimeError, match="unexpected subscriber crash"):
+            await redis_pubsub_delta_subscriber(
+                "redis://localhost:6379/0", reconnect_delay=0.01
+            )
+        await asyncio.wait_for(ws_closed.wait(), timeout=1.0)
+        assert isolated_manager.get_connection_count("AAPL") == 0
+        assert app_state.redis_pubsub_healthy is False
+        assert app_state.redis_pubsub_error == "unexpected subscriber crash"
+        ws.close.assert_awaited_once_with(
+            code=STREAM_INTERRUPTED_CLOSE_CODE,
+            reason=STREAM_INTERRUPTED_CLOSE_REASON,
+        )
+    finally:
         await isolated_manager.close_all()

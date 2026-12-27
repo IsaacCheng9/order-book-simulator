@@ -177,6 +177,12 @@ class ClientConnection:
                 return False
         return True
 
+    def begin_close(self) -> None:
+        """Mark the connection closed and cancel its sender task."""
+        self._closed = True
+        if not self.sender_task.done():
+            self.sender_task.cancel()
+
     async def close(
         self,
         *,
@@ -189,8 +195,7 @@ class ClientConnection:
             code: Optional WebSocket close code to send to the client.
             reason: Optional WebSocket close reason paired with ``code``.
         """
-        self._closed = True
-        self.sender_task.cancel()
+        self.begin_close()
         try:
             await self.sender_task
         except asyncio.CancelledError:
@@ -216,6 +221,7 @@ class WebSocketConnectionManager:
         self.connections_per_ticker: dict[str, dict[WebSocket, ClientConnection]] = (
             defaultdict(dict)
         )
+        self._background_close_tasks: set[asyncio.Task[None]] = set()
 
     def _remove_connection(self, websocket: WebSocket, ticker: str) -> None:
         """Remove a closed or overflowed connection without awaiting close."""
@@ -312,13 +318,32 @@ class WebSocketConnectionManager:
         for client_connection in list(ticker_connections.values()):
             client_connection.enqueue(message)
 
-    async def close_all(
+    @staticmethod
+    async def _close_client_background(
+        client: ClientConnection,
+        *,
+        code: int | None = None,
+        reason: str = "",
+    ) -> None:
+        """Close one client in a background task without surfacing task errors."""
+        try:
+            if code is None:
+                await client.close()
+            else:
+                await client.close(code=code, reason=reason)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Background WebSocket close failed: {exc}")
+
+    def disconnect_all_background(
         self,
         *,
         code: int | None = None,
         reason: str = "",
     ) -> None:
-        """Close all client connections across all tickers.
+        """Unregister all clients synchronously and close them in the background.
+
+        Used on Redis Pub/Sub drops and reconnects so a stalled WebSocket close
+        handshake cannot block Pub/Sub recovery.
 
         Args:
             code: Optional WebSocket close code sent to each client.
@@ -332,12 +357,69 @@ class WebSocketConnectionManager:
         self.connections_per_ticker.clear()
         if not clients_to_close:
             return
-        if code is None:
-            await asyncio.gather(*(client.close() for client in clients_to_close))
-        else:
-            await asyncio.gather(
-                *(client.close(code=code, reason=reason) for client in clients_to_close)
+
+        for client in clients_to_close:
+            client.begin_close()
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        for client in clients_to_close:
+            task = loop.create_task(
+                self._close_client_background(client, code=code, reason=reason)
             )
+            self._background_close_tasks.add(task)
+            task.add_done_callback(self._background_close_tasks.discard)
+
+    async def close_all(
+        self,
+        *,
+        code: int | None = None,
+        reason: str = "",
+        background_close_timeout: float = 1.0,
+    ) -> None:
+        """Close all client connections across all tickers.
+
+        Also drains any in-flight background close tasks up to
+        ``background_close_timeout`` seconds and cancels stragglers so shutdown
+        cannot block indefinitely on an unresponsive peer.
+
+        Args:
+            code: Optional WebSocket close code sent to each client.
+            reason: Optional WebSocket close reason paired with ``code``.
+            background_close_timeout: Maximum seconds to wait for pending
+                background close tasks before cancelling them.
+        """
+        clients_to_close = [
+            client
+            for clients in list(self.connections_per_ticker.values())
+            for client in list(clients.values())
+        ]
+        self.connections_per_ticker.clear()
+        if clients_to_close:
+            if code is None:
+                await asyncio.gather(*(client.close() for client in clients_to_close))
+            else:
+                await asyncio.gather(
+                    *(
+                        client.close(code=code, reason=reason)
+                        for client in clients_to_close
+                    )
+                )
+
+        pending_background = [
+            task for task in list(self._background_close_tasks) if not task.done()
+        ]
+        if pending_background:
+            _, still_pending = await asyncio.wait(
+                pending_background, timeout=background_close_timeout
+            )
+            if still_pending:
+                for task in still_pending:
+                    task.cancel()
+                await asyncio.gather(*still_pending, return_exceptions=True)
 
     def get_connection_count(self, ticker: str) -> int:
         """
@@ -387,7 +469,7 @@ async def redis_pubsub_delta_subscriber(
             if had_outage:
                 # Disconnect any client that subscribed while Pub/Sub was down
                 # so it reconnects and re-bootstraps against the live stream.
-                await ws_manager.close_all(
+                ws_manager.disconnect_all_background(
                     code=STREAM_INTERRUPTED_CLOSE_CODE,
                     reason=STREAM_INTERRUPTED_CLOSE_REASON,
                 )
@@ -437,7 +519,7 @@ async def redis_pubsub_delta_subscriber(
                 f"Redis Pub/Sub subscriber error: {exc}. "
                 f"Reconnecting in {delay:.2f}s..."
             )
-            await ws_manager.close_all(
+            ws_manager.disconnect_all_background(
                 code=STREAM_INTERRUPTED_CLOSE_CODE,
                 reason=STREAM_INTERRUPTED_CLOSE_REASON,
             )
@@ -445,6 +527,10 @@ async def redis_pubsub_delta_subscriber(
         except Exception as exc:
             app_state.redis_pubsub_healthy = False
             app_state.redis_pubsub_error = str(exc)
+            ws_manager.disconnect_all_background(
+                code=STREAM_INTERRUPTED_CLOSE_CODE,
+                reason=STREAM_INTERRUPTED_CLOSE_REASON,
+            )
             raise
         finally:
             if pubsub is not None:
