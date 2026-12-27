@@ -5326,12 +5326,13 @@ async def test_bound_commit_returns_false_when_ownership_lost_while_waiting_on_c
 
     await coordinator._commit_lock.acquire()
     lock_held = True
+    commit_task: asyncio.Task[bool] | None = None
     monkeypatch.setattr(coordinator._commit_lock, "acquire", signal_then_acquire)
     try:
         commit_task = asyncio.create_task(
             consumer._commit_in_generation(target_generation)
         )
-        await waiting_on_lock.wait()
+        await asyncio.wait_for(waiting_on_lock.wait(), timeout=2.0)
         assert not commit_task.done()
         if invalidation == "reset_generation":
             coordinator.reset_generation()
@@ -5340,8 +5341,11 @@ async def test_bound_commit_returns_false_when_ownership_lost_while_waiting_on_c
             coordinator.member_id = "member-16"
         coordinator._commit_lock.release()
         lock_held = False
-        committed = await commit_task
+        committed = await asyncio.wait_for(commit_task, timeout=2.0)
     finally:
+        if commit_task is not None and not commit_task.done():
+            commit_task.cancel()
+            await asyncio.gather(commit_task, return_exceptions=True)
         if lock_held:
             coordinator._commit_lock.release()
 
