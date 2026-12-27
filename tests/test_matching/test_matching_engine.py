@@ -352,3 +352,38 @@ async def test_large_sweep_market_data_chunks_keyed_to_single_partition(
         routed_partitions.add(partition)
 
     assert len(routed_partitions) == 1
+
+
+def test_set_ownership_epoch_valid_and_none(matching_engine: MatchingEngine):
+    """Update and clear _ownership_epoch for valid positive ints and None."""
+    assert matching_engine._ownership_epoch is None
+
+    matching_engine.set_ownership_epoch(1)
+    assert matching_engine._ownership_epoch == 1
+
+    matching_engine.set_ownership_epoch(42)
+    assert matching_engine._ownership_epoch == 42
+
+    matching_engine.set_ownership_epoch(None)
+    assert matching_engine._ownership_epoch is None
+
+    matching_engine.set_ownership_epoch(7)
+    matching_engine.clear_fence_tokens()
+    assert matching_engine._ownership_epoch is None
+
+
+@pytest.mark.parametrize("invalid_epoch", [0, -1, True, False])
+def test_set_ownership_epoch_rejects_invalid_values(
+    matching_engine: MatchingEngine,
+    invalid_epoch: int,
+):
+    """Reject non-positive and boolean epochs without mutating stored state."""
+    matching_engine.set_ownership_epoch(5)
+
+    with pytest.raises(
+        ValueError,
+        match="ownership epoch must be a positive integer or None",
+    ):
+        matching_engine.set_ownership_epoch(invalid_epoch)
+
+    assert matching_engine._ownership_epoch == 5
