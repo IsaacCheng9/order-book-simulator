@@ -8,6 +8,8 @@ from typing import Any
 import orjson
 from fastapi import WebSocket, WebSocketDisconnect
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import RedisError
 
@@ -444,6 +446,8 @@ async def redis_pubsub_delta_subscriber(
     reconnect_delay: float = 0.5,
     max_reconnect_delay: float = 10.0,
     subscribe_ack_timeout: float = 5.0,
+    socket_connect_timeout: float = 5.0,
+    socket_timeout: float = 5.0,
 ) -> None:
     """
     Supervised background task that subscribes to Redis Pub/Sub for delta
@@ -459,22 +463,34 @@ async def redis_pubsub_delta_subscriber(
         subscribe_ack_timeout: Maximum seconds to wait for Redis to
             acknowledge ``psubscribe`` before treating the connection as
             failed and reconnecting.
+        socket_connect_timeout: Maximum seconds to wait for the TCP connect
+            handshake to Redis.
+        socket_timeout: Maximum seconds to wait for Redis command writes and
+            handshake reads such as ``CLIENT SETINFO``.
     """
     delay = reconnect_delay
-    had_outage = False
+    poll_timeout = min(1.0, socket_timeout / 2)
     while True:
         redis: Redis | None = None
         pubsub: Any = None
         subscribed = False
         should_backoff = False
         try:
-            redis = Redis.from_url(redis_url)
+            # Disable internal redis-py retries so a dropped Pub/Sub socket
+            # immediately surfaces ConnectionError to the supervisor instead of
+            # opening a hidden replacement connection while health stays True.
+            redis = Redis.from_url(
+                redis_url,
+                socket_connect_timeout=socket_connect_timeout,
+                socket_timeout=socket_timeout,
+                retry=Retry(NoBackoff(), 0, supported_errors=()),
+            )
             pubsub = redis.pubsub()
             await pubsub.psubscribe("ws:deltas:*")
             subscribed = True
 
             # Wait for the Redis server's psubscribe acknowledgement before
-            # marking fan-out healthy or disconnecting outage clients.
+            # marking fan-out healthy or disconnecting pre-ack clients.
             ack_deadline = time.monotonic() + subscribe_ack_timeout
             while True:
                 remaining = ack_deadline - time.monotonic()
@@ -484,7 +500,7 @@ async def redis_pubsub_delta_subscriber(
                     )
                 ack_message = await pubsub.get_message(
                     ignore_subscribe_messages=False,
-                    timeout=min(1.0, remaining),
+                    timeout=min(poll_timeout, remaining),
                 )
                 if ack_message is None:
                     continue
@@ -494,22 +510,20 @@ async def redis_pubsub_delta_subscriber(
                 if msg_type == "psubscribe":
                     break
 
-            if had_outage:
-                # Disconnect any client that subscribed while Pub/Sub was down
-                # or before the server acknowledged re-subscription so it
-                # reconnects and re-bootstraps against the live stream.
-                ws_manager.disconnect_all_background(
-                    code=STREAM_INTERRUPTED_CLOSE_CODE,
-                    reason=STREAM_INTERRUPTED_CLOSE_REASON,
-                )
-                had_outage = False
+            # Disconnect any client that subscribed before psubscribe was
+            # acknowledged (either on initial startup or after an outage) so it
+            # reconnects and re-bootstraps against the live stream.
+            ws_manager.disconnect_all_background(
+                code=STREAM_INTERRUPTED_CLOSE_CODE,
+                reason=STREAM_INTERRUPTED_CLOSE_REASON,
+            )
             app_state.redis_pubsub_healthy = True
             app_state.redis_pubsub_error = None
             delay = reconnect_delay
 
             while True:
                 message = await pubsub.get_message(
-                    ignore_subscribe_messages=True, timeout=1
+                    ignore_subscribe_messages=True, timeout=poll_timeout
                 )
                 if message is None:
                     continue
@@ -543,7 +557,6 @@ async def redis_pubsub_delta_subscriber(
         except (RedisError, OSError) as exc:
             app_state.redis_pubsub_healthy = False
             app_state.redis_pubsub_error = str(exc)
-            had_outage = True
             logger.warning(
                 f"Redis Pub/Sub subscriber error: {exc}. "
                 f"Reconnecting in {delay:.2f}s..."

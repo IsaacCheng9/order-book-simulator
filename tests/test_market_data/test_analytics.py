@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from redis.exceptions import ResponseError
 
 from order_book_simulator.common.models import OrderBookState, OrderSide, OrderType
 from order_book_simulator.market_data.analytics import MarketDataAnalytics
@@ -411,14 +412,15 @@ async def test_get_vwap_merges_pre_deploy_legacy_and_post_deploy_trades(
     assert depth_entries[-1][1]["trade_stream_mirrored"] == "1"
 
 
-def _parse_test_stream_id(entry_id: str) -> tuple[int, int]:
+def _parse_test_stream_id(entry_id: str | bytes) -> tuple[int, int]:
     """Parse a '<ms>-<seq>' Redis stream ID into an integer tuple."""
-    ms_part, _, seq_part = entry_id.partition("-")
+    decoded = entry_id.decode("utf-8") if isinstance(entry_id, bytes) else entry_id
+    ms_part, _, seq_part = decoded.partition("-")
     return int(ms_part), int(seq_part or "0")
 
 
 class _RangeAwareStreamRedis:
-    """Minimal Redis Stream test double with per-stream IDs and xrange bounds."""
+    """Minimal Redis Stream test double with monotonic IDs and xrange bounds."""
 
     def __init__(self) -> None:
         self.streams: dict[str, list[tuple[str, dict]]] = {}
@@ -428,29 +430,47 @@ class _RangeAwareStreamRedis:
         key: str,
         fields: dict,
         *,
+        id: str | bytes = "*",
         entry_id: str | None = None,
         maxlen: int | None = None,
+        minid: str | bytes | None = None,
         **kwargs,
     ) -> str:
         stream = self.streams.setdefault(key, [])
-        if entry_id is None:
-            ts_ms = int(datetime.fromisoformat(fields["timestamp"]).timestamp() * 1000)
+        requested_id = entry_id if entry_id is not None else id
+        if isinstance(requested_id, bytes):
+            requested_id = requested_id.decode("utf-8")
+        if requested_id == "*":
+            ts_ms = int(datetime.now(UTC).timestamp() * 1000)
             if stream:
                 last_ms, last_seq = _parse_test_stream_id(stream[-1][0])
-                if ts_ms < last_ms:
+                if ts_ms <= last_ms:
                     ts_ms = last_ms
-                    seq = last_seq + 1
-                elif ts_ms == last_ms:
                     seq = last_seq + 1
                 else:
                     seq = 0
             else:
                 seq = 0
-            entry_id = f"{ts_ms}-{seq}"
-        stream.append((entry_id, dict(fields)))
+            resolved_id = f"{ts_ms}-{seq}"
+        else:
+            parsed = _parse_test_stream_id(requested_id)
+            if parsed <= (0, 0):
+                raise ResponseError("The ID specified in XADD must be greater than 0-0")
+            if stream and parsed <= _parse_test_stream_id(stream[-1][0]):
+                raise ResponseError(
+                    "The ID specified in XADD is equal or smaller than the "
+                    "target stream top item"
+                )
+            resolved_id = f"{parsed[0]}-{parsed[1]}"
+        stream.append((resolved_id, dict(fields)))
+        if minid is not None:
+            min_bound = _parse_test_stream_id(minid)
+            stream[:] = [
+                item for item in stream if _parse_test_stream_id(item[0]) >= min_bound
+            ]
         if maxlen and len(stream) > maxlen:
             self.streams[key] = stream[-maxlen:]
-        return entry_id
+        return resolved_id
 
     async def xrevrange(
         self,
@@ -639,3 +659,242 @@ async def test_get_market_depth_decodes_bytes_stream_fields(
         "spread": Decimal("1.00"),
         "mid_price": Decimal("100.50"),
     }
+
+
+@pytest.mark.asyncio
+async def test_legacy_trade_survives_new_trade_and_1500_depth_updates():
+    """Preserve a pre-deploy legacy trade after a new trade and 1,500 depth writes."""
+    stock_id = uuid4()
+    fake_redis = _RangeAwareStreamRedis()
+    analytics = MarketDataAnalytics(fake_redis)  # pyrefly: ignore[bad-argument-type]
+    bids = [create_price_level(Decimal("100.00"), Decimal(10))]
+    asks = [create_price_level(Decimal("101.00"), Decimal(10))]
+
+    legacy_at = datetime.now(UTC) - timedelta(seconds=20)
+    legacy_ms = int(legacy_at.timestamp() * 1000)
+    await fake_redis.xadd(
+        f"market_data:{stock_id}",
+        {
+            "timestamp": legacy_at.isoformat(),
+            "last_trade_price": "100.00",
+            "last_trade_quantity": "10",
+        },
+        id=f"{legacy_ms}-0",
+    )
+
+    # First post-deploy trade (30 @ 104) must migrate legacy 10 @ 100 first.
+    await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        bid_levels=bids,
+        ask_levels=asks,
+        last_trade_price=Decimal("104.00"),
+        last_trade_quantity=Decimal(30),
+        trades=[{"price": Decimal("104.00"), "quantity": Decimal(30)}],
+        sequence_number=1,
+    )
+
+    # Before eviction (legacy entry still in market_data), no double-counting.
+    assert await analytics.get_vwap(stock_id, window=timedelta(minutes=1)) == Decimal(
+        103
+    )
+
+    # Evict the legacy entry from market_data with 1,500 depth-only updates.
+    for seq in range(2, 1502):
+        await analytics.record_state_from_order_book(
+            stock_id=stock_id,
+            bid_levels=bids,
+            ask_levels=asks,
+            last_trade_price=Decimal("104.00"),
+            last_trade_quantity=Decimal(30),
+            trades=[],
+            sequence_number=seq,
+        )
+
+    depth_entries = await fake_redis.xrange(f"market_data:{stock_id}", min="-", max="+")
+    assert len(depth_entries) == 1000
+    assert all(eid != f"{legacy_ms}-0" for eid, _ in depth_entries)
+
+    # VWAP must remain (100 * 10 + 104 * 30) / 40 = 103.
+    assert await analytics.get_vwap(stock_id, window=timedelta(minutes=1)) == Decimal(
+        103
+    )
+
+
+@pytest.mark.asyncio
+async def test_legacy_trade_survives_1500_depth_only_updates_with_zero_new_trades():
+    """Migrate legacy trades even when only depth-only updates follow deploy."""
+    stock_id = uuid4()
+    fake_redis = _RangeAwareStreamRedis()
+    analytics = MarketDataAnalytics(fake_redis)  # pyrefly: ignore[bad-argument-type]
+    bids = [create_price_level(Decimal("100.00"), Decimal(10))]
+    asks = [create_price_level(Decimal("101.00"), Decimal(10))]
+
+    legacy_at = datetime.now(UTC) - timedelta(seconds=15)
+    legacy_ms = int(legacy_at.timestamp() * 1000)
+    await fake_redis.xadd(
+        f"market_data:{stock_id}",
+        {
+            "timestamp": legacy_at.isoformat(),
+            "last_trade_price": "100.00",
+            "last_trade_quantity": "10",
+        },
+        id=f"{legacy_ms}-0",
+    )
+
+    for seq in range(1, 1501):
+        await analytics.record_state_from_order_book(
+            stock_id=stock_id,
+            bid_levels=bids,
+            ask_levels=asks,
+            last_trade_price=Decimal("100.00"),
+            last_trade_quantity=Decimal(10),
+            trades=[],
+            sequence_number=seq,
+        )
+
+    depth_entries = await fake_redis.xrange(f"market_data:{stock_id}", min="-", max="+")
+    assert len(depth_entries) == 1000
+    assert all(eid != f"{legacy_ms}-0" for eid, _ in depth_entries)
+
+    assert await analytics.get_vwap(stock_id, window=timedelta(minutes=1)) == Decimal(
+        100
+    )
+
+
+@pytest.mark.asyncio
+async def test_legacy_trade_migration_is_idempotent_across_restart():
+    """Do not duplicate trades or fail monotonic ID checks after restart."""
+    stock_id = uuid4()
+    fake_redis = _RangeAwareStreamRedis()
+    analytics_before_restart = MarketDataAnalytics(
+        fake_redis  # pyrefly: ignore[bad-argument-type]
+    )
+
+    legacy_at = datetime.now(UTC) - timedelta(seconds=15)
+    legacy_ms = int(legacy_at.timestamp() * 1000)
+    await fake_redis.xadd(
+        f"market_data:{stock_id}",
+        {
+            "timestamp": legacy_at.isoformat(),
+            "last_trade_price": "100.00",
+            "last_trade_quantity": "10",
+        },
+        id=f"{legacy_ms}-0",
+    )
+
+    await analytics_before_restart.record_state_from_order_book(
+        stock_id=stock_id,
+        bid_levels=[],
+        ask_levels=[],
+        last_trade_price=Decimal("104.00"),
+        last_trade_quantity=Decimal(30),
+        trades=[{"price": Decimal("104.00"), "quantity": Decimal(30)}],
+        sequence_number=1,
+    )
+
+    # Fresh instance simulates a process restart while the legacy entry is
+    # still retained in market_data:{stock_id}.
+    analytics_after_restart = MarketDataAnalytics(
+        fake_redis  # pyrefly: ignore[bad-argument-type]
+    )
+    await analytics_after_restart.record_state_from_order_book(
+        stock_id=stock_id,
+        bid_levels=[],
+        ask_levels=[],
+        last_trade_price=Decimal("104.00"),
+        last_trade_quantity=Decimal(30),
+        trades=[],
+        sequence_number=2,
+    )
+
+    trade_entries = await fake_redis.xrange(
+        f"market_data_trades:{stock_id}", min="-", max="+"
+    )
+    assert len(trade_entries) == 2
+    assert await analytics_after_restart.get_vwap(
+        stock_id, window=timedelta(minutes=1)
+    ) == Decimal(103)
+
+
+@pytest.mark.asyncio
+async def test_migrated_legacy_trade_expires_by_original_timestamp_when_newer_exists():
+    """Honour original legacy trade timestamp when migrated after a newer trade."""
+    stock_id = uuid4()
+    fake_redis = _RangeAwareStreamRedis()
+    analytics = MarketDataAnalytics(fake_redis)  # pyrefly: ignore[bad-argument-type]
+
+    now = datetime.now(UTC)
+    legacy_at = now - timedelta(seconds=65)
+    legacy_ms = int(legacy_at.timestamp() * 1000)
+    newer_at = now - timedelta(seconds=10)
+    newer_ms = int(newer_at.timestamp() * 1000)
+
+    # Unmirrored 65-second-old legacy trade (10 @ 100) in market_data.
+    await fake_redis.xadd(
+        f"market_data:{stock_id}",
+        {
+            "timestamp": legacy_at.isoformat(),
+            "last_trade_price": "100.00",
+            "last_trade_quantity": "10",
+        },
+        id=f"{legacy_ms}-0",
+    )
+
+    # Newer trade (30 @ 104) already present in market_data_trades with a
+    # higher stream ID so migration must fall back to id='*' + event_time_ms.
+    await fake_redis.xadd(
+        f"market_data_trades:{stock_id}",
+        {
+            "timestamp": newer_at.isoformat(),
+            "trade_notional": "3120.00",
+            "trade_volume": "30",
+            "last_trade_price": "104.00",
+            "last_trade_quantity": "30",
+            "sequence_number": "1",
+        },
+        id=f"{newer_ms}-0",
+    )
+
+    # Trigger migration via a depth-only update.
+    await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        bid_levels=[],
+        ask_levels=[],
+        last_trade_price=Decimal("104.00"),
+        last_trade_quantity=Decimal(30),
+        trades=[],
+        sequence_number=2,
+    )
+
+    trade_entries = await fake_redis.xrange(
+        f"market_data_trades:{stock_id}", min="-", max="+"
+    )
+    assert len(trade_entries) == 2
+    migrated_fields = trade_entries[1][1]
+    assert migrated_fields["legacy_source_id"] == f"{legacy_ms}-0"
+    assert migrated_fields["event_time_ms"] == str(legacy_ms)
+
+    # 1-minute window excludes the 65s-old migrated legacy trade -> 104.
+    assert await analytics.get_vwap(stock_id, window=timedelta(minutes=1)) == Decimal(
+        104
+    )
+    # 2-minute window includes both without double-counting -> 103.
+    assert await analytics.get_vwap(stock_id, window=timedelta(minutes=2)) == Decimal(
+        103
+    )
+
+    # Restarting again while legacy entry is still present remains idempotent.
+    restarted = MarketDataAnalytics(fake_redis)  # pyrefly: ignore[bad-argument-type]
+    await restarted.record_state_from_order_book(
+        stock_id=stock_id,
+        bid_levels=[],
+        ask_levels=[],
+        last_trade_price=Decimal("104.00"),
+        last_trade_quantity=Decimal(30),
+        trades=[],
+        sequence_number=3,
+    )
+    trade_entries_after = await fake_redis.xrange(
+        f"market_data_trades:{stock_id}", min="-", max="+"
+    )
+    assert len(trade_entries_after) == 2
