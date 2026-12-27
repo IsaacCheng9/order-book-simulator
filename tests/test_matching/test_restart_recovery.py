@@ -5102,8 +5102,19 @@ async def test_bound_commit_exhausts_max_attempts_on_persistent_retriable_error(
 
 
 @pytest.mark.asyncio
-async def test_bound_commit_returns_false_when_ownership_lost_before_kafka_error():
-    """Return False without retrying if ownership drops before KafkaError."""
+@pytest.mark.parametrize(
+    ("mode", "error_cls"),
+    [
+        ("retriable_transport", RequestTimedOutError),
+        ("non_retriable_broker", TopicAuthorizationFailedError),
+    ],
+)
+async def test_bound_commit_returns_false_when_ownership_lost_before_kafka_error(
+    mode: str,
+    error_cls: type[KafkaError],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Return False without sleeping or raising if ownership drops mid-commit."""
     attempts = 0
     coordinator_holder: dict[str, GroupCoordinator] = {}
 
@@ -5115,8 +5126,13 @@ async def test_bound_commit_returns_false_when_ownership_lost_before_kafka_error
             attempts += 1
             # Invalidate coordinator identity while the commit is in flight.
             coordinator_holder["coordinator"].reset_generation()
-            raise RequestTimedOutError("in-flight timeout after generation loss")
+            if mode == "retriable_transport":
+                raise error_cls("in-flight timeout after generation loss")
+            assert issubclass(error_cls, BrokerResponseError)
+            return OffsetCommitResponse_v2([("orders", [(0, error_cls.errno)])])
 
+    sleep_spy = AsyncMock()
+    monkeypatch.setattr(order_consumer_module.asyncio, "sleep", sleep_spy)
     consumer, coordinator, _, _ = _build_bound_commit_harness(
         OwnershipLossBeforeErrorClient(),
         generation=9,
@@ -5129,3 +5145,4 @@ async def test_bound_commit_returns_false_when_ownership_lost_before_kafka_error
 
     assert committed is False
     assert attempts == 1
+    sleep_spy.assert_not_awaited()
