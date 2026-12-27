@@ -102,6 +102,9 @@ _UPSERT_ORDER_SQL = text("""
             ELSE EXCLUDED.created_at
         END,
         filled_quantity = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.filled_quantity
             WHEN order_.status = 'REJECTED'
                 AND EXCLUDED.status IN (
                     'PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED'
@@ -113,6 +116,9 @@ _UPSERT_ORDER_SQL = text("""
             ELSE order_.filled_quantity
         END,
         total_fee = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.total_fee
             WHEN order_.status = 'REJECTED'
                 AND EXCLUDED.status IN (
                     'PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED'

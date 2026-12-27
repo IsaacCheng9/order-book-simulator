@@ -1646,6 +1646,7 @@ async def test_persist_rejected_orders_monotonically_in_sqlite():
             oid: UUID,
             reason: str,
             updated_at: str = t2,
+            total_fee: str = "0",
         ) -> dict[str, Any]:
             return {
                 "id": str(oid),
@@ -1657,7 +1658,7 @@ async def test_persist_rejected_orders_monotonically_in_sqlite():
                 "price": "999.99",
                 "quantity": "99",
                 "filled_quantity": "0",
-                "total_fee": "0",
+                "total_fee": total_fee,
                 "time_in_force": "IOC",
                 "client_order_id": "rejected-cid",
                 "rejection_reason": reason,
@@ -1674,7 +1675,9 @@ async def test_persist_rejected_orders_monotonically_in_sqlite():
                     _accepted_update(filled_id, "FILLED", "10", t0),
                     _accepted_update(partial_id, "PARTIALLY_FILLED", "4", t0),
                     _accepted_update(cancelled_id, "CANCELLED", "2", t0),
-                    _rejected_update(upgraded_id, "out-of-order duplicate", t2),
+                    _rejected_update(
+                        upgraded_id, "out-of-order duplicate", t2, total_fee="5.00"
+                    ),
                     _rejected_update(
                         rejected_only_id, "STOP orders are not supported.", t0
                     ),
@@ -1682,15 +1685,24 @@ async def test_persist_rejected_orders_monotonically_in_sqlite():
                 session,
             )
 
-        # Batch 2: duplicate-ID REJECTED arrives for PENDING/FILLED/PARTIAL/CANCELLED,
-        # while the accepted PENDING arrives for upgraded_id with earlier updated_at.
+        # Batch 2: duplicate-ID REJECTED (including a spoofed positive total_fee)
+        # arrives for PENDING/FILLED/PARTIAL/CANCELLED, while the accepted PENDING
+        # arrives for upgraded_id with earlier updated_at.
         async with session_factory() as session, session.begin():
             await persist_orders(
                 [
-                    _rejected_update(pending_id, "duplicate bad msg", t2),
-                    _rejected_update(filled_id, "duplicate bad msg", t2),
-                    _rejected_update(partial_id, "duplicate bad msg", t2),
-                    _rejected_update(cancelled_id, "duplicate bad msg", t2),
+                    _rejected_update(
+                        pending_id, "duplicate bad msg", t2, total_fee="5.00"
+                    ),
+                    _rejected_update(
+                        filled_id, "duplicate bad msg", t2, total_fee="5.00"
+                    ),
+                    _rejected_update(
+                        partial_id, "duplicate bad msg", t2, total_fee="5.00"
+                    ),
+                    _rejected_update(
+                        cancelled_id, "duplicate bad msg", t2, total_fee="5.00"
+                    ),
                     _accepted_update(upgraded_id, "PENDING", "0", t0),
                 ],
                 session,
@@ -1702,7 +1714,7 @@ async def test_persist_rejected_orders_monotonically_in_sqlite():
                     await session.execute(
                         text(
                             "SELECT id, user_id, type, side, price, quantity, "
-                            "filled_quantity, status, time_in_force, "
+                            "filled_quantity, total_fee, status, time_in_force, "
                             "client_order_id, rejection_reason, created_at, "
                             "updated_at FROM order_"
                         )
@@ -1727,6 +1739,7 @@ async def test_persist_rejected_orders_monotonically_in_sqlite():
             assert Decimal(str(row["price"])) == Decimal("100.00")
             assert Decimal(str(row["quantity"])) == Decimal(10)
             assert Decimal(str(row["filled_quantity"])) == Decimal(0)
+            assert Decimal(str(row["total_fee"])) == Decimal(0)
             assert row["time_in_force"] == "GTC"
             assert row["client_order_id"] == "accepted-cid"
             assert datetime.fromisoformat(str(row["created_at"])) == expected_created
@@ -1740,6 +1753,7 @@ async def test_persist_rejected_orders_monotonically_in_sqlite():
             row = by_id[oid]
             assert row["status"] == expected_status
             assert Decimal(str(row["filled_quantity"])) == expected_filled
+            assert Decimal(str(row["total_fee"])) == Decimal(0)
             assert row["rejection_reason"] is None
             assert UUID(row["user_id"]) == user_id
             assert row["type"] == "LIMIT"

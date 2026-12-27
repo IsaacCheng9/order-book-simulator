@@ -135,6 +135,73 @@ def test_blotter_client_helpers_get_orders_get_order_and_cancel_order(
     assert delete_calls[0][1] == {"ticker": "AAPL", "stock_id": stock_id}
 
 
+def test_blotter_client_helpers_handle_error_responses_and_exceptions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Handle 404, non-200, and RequestException outcomes for blotter helpers."""
+    order_id = str(uuid4())
+    warning_mock = MagicMock()
+    error_mock = MagicMock()
+    monkeypatch.setattr(api_client.st, "warning", warning_mock)
+    monkeypatch.setattr(api_client.st, "error", error_mock)
+
+    get_outcomes: list[_FakeResponse | Exception] = [
+        _FakeResponse(404),
+        _FakeResponse(503),
+        requests.RequestException("orders timeout"),
+        _FakeResponse(500),
+        requests.RequestException("order timeout"),
+    ]
+    delete_outcomes: list[_FakeResponse | Exception] = [
+        _FakeResponse(502),
+        requests.RequestException("cancel timeout"),
+    ]
+
+    def fake_get(
+        url: str,
+        params: dict[str, Any] | None = None,
+        timeout: int = 5,
+    ) -> _FakeResponse:
+        del url, params, timeout
+        outcome = get_outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def fake_delete(
+        url: str,
+        params: dict[str, Any] | None = None,
+        timeout: int = 5,
+    ) -> _FakeResponse:
+        del url, params, timeout
+        outcome = delete_outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(api_client.requests, "get", fake_get)
+    monkeypatch.setattr(api_client.requests, "delete", fake_delete)
+
+    assert api_client.get_orders(ticker="UNKNOWN") is None
+    warning_mock.assert_called_once_with("No matching stock or orders found")
+    assert api_client.get_orders() is None
+    assert api_client.get_orders() is None
+    assert api_client.get_order(order_id) is None
+    assert api_client.get_order(order_id) is None
+    assert api_client.cancel_order(order_id, "AAPL") is None
+    assert api_client.cancel_order(order_id, "AAPL") is None
+
+    error_messages = [call.args[0] for call in error_mock.call_args_list]
+    assert error_messages == [
+        "Failed to fetch orders: 503",
+        "Error fetching orders: orders timeout",
+        f"Failed to fetch order {order_id}: 500",
+        f"Error fetching order {order_id}: order timeout",
+        f"Failed to cancel order {order_id}: 502",
+        f"Error cancelling order {order_id}: cancel timeout",
+    ]
+
+
 def test_get_all_stocks_and_global_analytics_use_cache_and_do_not_cache_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
