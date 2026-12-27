@@ -1,3 +1,4 @@
+import logging
 from dataclasses import asdict
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -13,6 +14,8 @@ from order_book_simulator.common.models import Delta
 from order_book_simulator.market_data.analytics import MarketDataAnalytics
 from order_book_simulator.matching.order_book import OrderBook
 from order_book_simulator.multicast.multicast_publisher import MulticastPublisher
+
+logger = logging.getLogger(__name__)
 
 # Conservative per-message byte budget well below Kafka's 1 MiB default limit.
 MAX_MARKET_DATA_MESSAGE_BYTES = 512 * 1024
@@ -133,18 +136,24 @@ class MatchingEngine:
         self.multicast_publisher: MulticastPublisher | None = multicast_publisher
 
     def _publish_deltas_to_multicast(self, deltas: list[Delta]) -> None:
-        """
-        Publishes the deltas to the multicast group.
+        """Publish deltas to the multicast group without failing order matching.
 
         Args:
             deltas: The list of deltas to publish.
         """
-        if self.multicast_publisher:
-            for delta in deltas:
+        if not self.multicast_publisher:
+            return
+        for delta in deltas:
+            try:
                 self.multicast_publisher.send(
                     delta.ticker,
                     delta.sequence_number,
                     orjson.dumps(asdict(delta), default=str),
+                )
+            except OSError as exc:
+                logger.warning(
+                    "Multicast delta send failed for "
+                    f"{delta.ticker} seq={delta.sequence_number}: {exc}"
                 )
 
     async def _publish_market_data(
@@ -229,12 +238,17 @@ class MatchingEngine:
         every recovered stock, even if Redis started empty.
         """
         for stock_id, order_book in self.order_books.items():
+            current_sequence = order_book.delta_buffer.current_sequence
             await order_book_cache.replace_order_book_and_deltas(
                 stock_id,
                 order_book.get_full_snapshot(),
                 order_book.delta_buffer.get_recent_deltas(),
-                order_book.delta_buffer.current_sequence,
+                current_sequence,
             )
+            if self.multicast_publisher is not None and current_sequence > 0:
+                self.multicast_publisher.seed_sequence(
+                    order_book.ticker, current_sequence
+                )
 
     async def cancel_order(
         self,

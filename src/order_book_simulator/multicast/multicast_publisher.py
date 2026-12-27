@@ -65,6 +65,27 @@ class MulticastPublisher:
                 # Interval elapsed - send next heartbeat.
                 continue
 
+    def seed_sequence(self, symbol: str, sequence_number: int) -> None:
+        """Seed the latest known sequence for a symbol after state recovery.
+
+        Updates the tracked sequence monotonically without transmitting a
+        datagram so subsequent heartbeats advertise the recovered watermark.
+
+        Args:
+            symbol: Ticker symbol identifying the stream.
+            sequence_number: Recovered per-symbol delta sequence number.
+
+        Raises:
+            ValueError: If symbol is empty or sequence_number is negative.
+        """
+        if not symbol:
+            raise ValueError("symbol must be non-empty.")
+        if isinstance(sequence_number, bool) or sequence_number < 0:
+            raise ValueError("sequence_number must be a non-negative integer.")
+        self._latest_sequences[symbol] = max(
+            sequence_number, self._latest_sequences.get(symbol, 0)
+        )
+
     def send(self, symbol: str, sequence_number: int, payload: bytes) -> None:
         """
         Send a per-symbol delta message to the multicast group.

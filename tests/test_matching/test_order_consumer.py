@@ -495,3 +495,51 @@ async def test_main_isolates_cleanup_failures_and_preserves_error(
     fake_multicast.close.assert_awaited_once()
     fake_redis.aclose.assert_awaited_once()
     cache_close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_main_starts_multicast_heartbeats_only_via_on_ready_hook(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Defer multicast heartbeat startup until OrderConsumer invokes on_ready."""
+    fake_redis = AsyncMock()
+    fake_producer = AsyncMock()
+    fake_multicast = AsyncMock()
+    captured_kwargs: dict[str, Any] = {}
+
+    class CapturingConsumer:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_kwargs.update(kwargs)
+
+        async def start(self) -> None:
+            # Heartbeats must not have started before replay completes.
+            fake_multicast.start_heartbeat_task.assert_not_awaited()
+            on_ready = captured_kwargs["on_ready"]
+            await on_ready()
+
+        async def stop(self) -> None:
+            pass
+
+    cache_close = AsyncMock()
+    monkeypatch.setattr(
+        order_consumer_module.Redis,
+        "from_url",
+        lambda url, **kwargs: fake_redis,
+    )
+    monkeypatch.setattr(
+        order_consumer_module,
+        "AIOKafkaProducer",
+        lambda **kwargs: fake_producer,
+    )
+    monkeypatch.setattr(
+        order_consumer_module,
+        "MulticastPublisher",
+        lambda **kwargs: fake_multicast,
+    )
+    monkeypatch.setattr(order_consumer_module, "OrderConsumer", CapturingConsumer)
+    monkeypatch.setattr(order_consumer_module.order_book_cache, "close", cache_close)
+
+    await order_consumer_module.main()
+
+    fake_multicast.start_heartbeat_task.assert_awaited_once_with(interval_seconds=1.0)
+    fake_multicast.close.assert_awaited_once()

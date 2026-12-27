@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, ClassVar
-from unittest.mock import AsyncMock
+from typing import Any, ClassVar, cast
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import orjson
@@ -13,6 +13,7 @@ from order_book_simulator.market_data.analytics import MarketDataAnalytics
 from order_book_simulator.matching import order_consumer as order_consumer_module
 from order_book_simulator.matching.matching_engine import MatchingEngine
 from order_book_simulator.matching.order_consumer import OrderConsumer
+from order_book_simulator.multicast.multicast_publisher import MulticastPublisher
 
 
 class InMemoryKafkaCluster:
@@ -895,3 +896,51 @@ async def test_malformed_cancel_timestamp_skipped_and_missing_uses_record_ts(
     assert len(deltas) == 2
     assert deltas[-1]["delta_type"] == "LEVEL_REMOVE"
     assert deltas[-1]["timestamp"] == cancel_record.timestamp / 1000
+
+
+@pytest.mark.asyncio
+async def test_startup_replay_seeds_multicast_sequences_before_on_ready(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Seed multicast sequences during replay before on_ready starts heartbeats."""
+    stock_id = uuid4()
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    cluster = InMemoryKafkaCluster()
+    cluster.append(
+        {
+            "type": "order",
+            "id": str(uuid4()),
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "price": "100.00",
+            "quantity": "10",
+            "gateway_received_at": base.isoformat(),
+        }
+    )
+    cluster.committed_offset = 1
+
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", ReplayableKafkaConsumer
+    )
+    ReplayableKafkaConsumer.cluster = cluster
+    ReplayableKafkaConsumer.stop_at_offset = None
+
+    call_order: list[str] = []
+    mock_multicast = MagicMock(spec=MulticastPublisher)
+    mock_multicast.seed_sequence.side_effect = lambda sym, seq: call_order.append(
+        f"seed:{sym}:{seq}"
+    )
+
+    async def on_ready() -> None:
+        call_order.append("on_ready")
+
+    engine = MatchingEngine(
+        AsyncMock(),
+        MarketDataAnalytics(order_book_cache.redis),
+        multicast_publisher=cast(MulticastPublisher, mock_multicast),
+    )
+    await OrderConsumer(matching_engine=engine, on_ready=on_ready).start()
+
+    assert call_order == ["seed:AAPL:1", "on_ready"]

@@ -225,3 +225,46 @@ async def test_large_sweep_above_delta_history_publishes_all_deltas(
     )
     assert retained is not None
     assert len(retained) == MAX_DELTA_HISTORY
+
+
+@pytest.mark.asyncio
+async def test_multicast_send_oserror_does_not_abort_kafka_publish(
+    matching_engine: MatchingEngine,
+    mock_kafka_producer,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Log and absorb multicast UDP OSError so Kafka publish still succeeds."""
+    caplog.set_level("WARNING")
+    mock_multicast = MagicMock(spec=MulticastPublisher)
+    mock_multicast.send.side_effect = OSError("network unreachable")
+    matching_engine.multicast_publisher = cast(MulticastPublisher, mock_multicast)
+
+    stock_id = uuid4()
+    await matching_engine.process_order(create_order(stock_id))
+
+    mock_multicast.send.assert_called_once()
+    mock_kafka_producer.send_and_wait.assert_awaited_once()
+    assert "Multicast delta send failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sync_state_to_cache_seeds_multicast_publisher_sequences(
+    matching_engine: MatchingEngine,
+):
+    """Seed positive recovered sequences into multicast_publisher during sync."""
+    mock_multicast = MagicMock(spec=MulticastPublisher)
+    matching_engine.multicast_publisher = cast(MulticastPublisher, mock_multicast)
+
+    active_stock_id = uuid4()
+    active_book = OrderBook(active_stock_id, "AAPL")
+    active_book.add_order(create_order(active_stock_id))
+    matching_engine.order_books[active_stock_id] = active_book
+
+    empty_stock_id = uuid4()
+    matching_engine.order_books[empty_stock_id] = OrderBook(empty_stock_id, "EMPTY")
+
+    await matching_engine.sync_state_to_cache()
+
+    mock_multicast.seed_sequence.assert_called_once_with(
+        "AAPL", active_book.delta_buffer.current_sequence
+    )

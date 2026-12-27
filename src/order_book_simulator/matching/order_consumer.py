@@ -73,6 +73,7 @@ class OrderConsumer:
         retry_delay: int = 5,
         session_timeout_ms: int = 10000,
         heartbeat_interval_ms: int = 1000,
+        on_ready: Callable[[], Awaitable[Any]] | None = None,
     ):
         """
         Creates a new order consumer.
@@ -87,6 +88,8 @@ class OrderConsumer:
             retry_delay: Delay between connection attempts in seconds.
             session_timeout_ms: Kafka session timeout in milliseconds.
             heartbeat_interval_ms: Kafka heartbeat interval in milliseconds.
+            on_ready: Optional async hook invoked once startup replay completes
+                and before live consumption begins.
         """
         self.consumer: AIOKafkaConsumer | None = None
         self.matching_engine = matching_engine
@@ -99,6 +102,7 @@ class OrderConsumer:
         self.retry_delay = retry_delay
         self.session_timeout_ms = session_timeout_ms
         self.heartbeat_interval_ms = heartbeat_interval_ms
+        self.on_ready = on_ready
         self._rebalance_generation: int = 0
         self._replayed_generation: int = -1
 
@@ -621,6 +625,8 @@ class OrderConsumer:
 
         try:
             await self._replay_committed_orders()
+            if self.on_ready is not None:
+                await self.on_ready()
             async for message in self.consumer:
                 if self._replayed_generation != self._rebalance_generation:
                     if hasattr(self.consumer, "seek"):
@@ -686,14 +692,19 @@ async def main() -> None:
             analytics=analytics,
             multicast_publisher=multicast_publisher,
         )
+
+        async def _start_multicast_heartbeats() -> None:
+            if multicast_publisher is not None:
+                await multicast_publisher.start_heartbeat_task(interval_seconds=1.0)
+
         consumer = OrderConsumer(
             matching_engine=matching_engine,
             bootstrap_servers=bootstrap_servers,
             session_timeout_ms=10000,
             heartbeat_interval_ms=1000,
+            on_ready=_start_multicast_heartbeats,
         )
 
-        await multicast_publisher.start_heartbeat_task(interval_seconds=1.0)
         await consumer.start()
     except KeyboardInterrupt:
         logger.info("Shutting down consumer...")
