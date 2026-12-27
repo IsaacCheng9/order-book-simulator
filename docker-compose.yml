@@ -87,7 +87,7 @@ services:
     environment:
       - DATABASE_URL=postgresql+asyncpg://orderbook_user:orderbook_password@postgres:5432/orderbook_db
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./resources:/app/resources
 
@@ -135,7 +135,7 @@ services:
       - redis
       - gateway
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     environment:
       - REDIS_URL=redis://redis:6379/0
       - GATEWAY_URL=http://gateway:8000
