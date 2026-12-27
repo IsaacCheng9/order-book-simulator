@@ -2,7 +2,7 @@ import asyncio
 import logging
 import random
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from inspect import isawaitable
@@ -132,6 +132,8 @@ class MarketSimulator:
         self.order_queue: asyncio.Queue[OrderRequest | None] = asyncio.Queue(
             maxsize=queue_size
         )
+        self._order_passive_flags: OrderedDict[str, bool] = OrderedDict()
+        self._max_passive_flags = max(queue_size * 2, 1024)
         self.workers: list[asyncio.Task[None]] = []
         self.running = False
 
@@ -294,6 +296,11 @@ class MarketSimulator:
         async for order in producer.generate_orders_async():
             if not self.running:
                 break
+            if cid := order.client_order_id:
+                self._order_passive_flags[cid] = self._is_passive_limit_order(order)
+                self._order_passive_flags.move_to_end(cid)
+                if len(self._order_passive_flags) > self._max_passive_flags:
+                    self._order_passive_flags.popitem(last=False)
             await self.order_queue.put(order)
 
     async def _order_worker(
@@ -332,6 +339,8 @@ class MarketSimulator:
                     and random.random() < self.cancel_ratio
                 ):
                     is_cancellation = True
+                    if order.client_order_id:
+                        self._order_passive_flags.pop(order.client_order_id, None)
                     order_id, ticker = self._tracked_orders.pop()
                     result = cancel_handler(order_id, ticker, session)
                 else:
@@ -407,7 +416,7 @@ class MarketSimulator:
         """
         try:
             payload = await response.json()
-        except ValueError, aiohttp.ContentTypeError:
+        except ValueError, TimeoutError, aiohttp.ClientError:
             return
         if isinstance(payload, dict):
             order_id = payload.get("id")
@@ -432,6 +441,13 @@ class MarketSimulator:
         """
         if not session:
             return False
+        is_passive = (
+            self._order_passive_flags.pop(order.client_order_id, None)
+            if order.client_order_id
+            else None
+        )
+        if is_passive is None:
+            is_passive = self._is_passive_limit_order(order)
         try:
             async with session.post(
                 f"{api_url.rstrip('/')}/v1/order-book",
@@ -448,7 +464,7 @@ class MarketSimulator:
             ) as response:
                 if response.status != 200:
                     return False
-                if self._is_passive_limit_order(order):
+                if is_passive:
                     await self._track_submitted_order(response, order.ticker)
                 return True
         except (TimeoutError, aiohttp.ClientError) as e:

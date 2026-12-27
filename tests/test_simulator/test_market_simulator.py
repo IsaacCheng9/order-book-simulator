@@ -911,3 +911,123 @@ async def test_track_submitted_order_ignores_malformed_and_missing_id_payloads()
         await simulator._track_submitted_order(response, "AAPL")
 
     assert list(simulator._tracked_orders) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        aiohttp.ClientPayloadError("truncated body"),
+        TimeoutError("response body read timed out"),
+    ],
+)
+async def test_send_order_http_returns_true_when_tracking_json_read_fails(
+    exc: Exception,
+) -> None:
+    """Return True without tracking when reading an HTTP 200 JSON body fails."""
+    simulator = MarketSimulator(
+        tickers=["AAPL"],
+        base_prices={"AAPL": 175.0},
+        min_order_sizes={"AAPL": Decimal(1)},
+        max_order_sizes={"AAPL": Decimal(10)},
+    )
+    response_cm = _make_response_cm(200)
+    response_cm.__aenter__.return_value.json = AsyncMock(side_effect=exc)
+    session = MagicMock()
+    session.post = MagicMock(return_value=response_cm)
+
+    passive_buy = OrderRequest(
+        user_id=uuid4(),
+        ticker="AAPL",
+        type=OrderType.LIMIT,
+        side=OrderSide.BUY,
+        price=Decimal("174.95"),
+        quantity=Decimal(5),
+        time_in_force="DAY",
+    )
+
+    accepted = await simulator._send_order_http(passive_buy, session, "http://gw:8000")
+
+    assert accepted is True
+    assert list(simulator._tracked_orders) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("passive_side", "aggressive_side", "order_price", "shifted_mid"),
+    [
+        (OrderSide.BUY, OrderSide.SELL, Decimal("174.95"), 170.0),
+        (OrderSide.SELL, OrderSide.BUY, Decimal("175.05"), 180.0),
+    ],
+)
+async def test_generation_time_passive_classification_survives_mid_drift(
+    monkeypatch: pytest.MonkeyPatch,
+    passive_side: OrderSide,
+    aggressive_side: OrderSide,
+    order_price: Decimal,
+    shifted_mid: float,
+) -> None:
+    """Preserve generation-time passive tracking even if mid moves in queue."""
+    simulator = MarketSimulator(
+        tickers=["AAPL"],
+        base_prices={"AAPL": 175.0},
+        min_order_sizes={"AAPL": Decimal(1)},
+        max_order_sizes={"AAPL": Decimal(10)},
+        cancel_ratio=0.0,
+        num_workers=1,
+        num_producers=1,
+        queue_size=10,
+    )
+    passive_order = OrderRequest(
+        user_id=uuid4(),
+        ticker="AAPL",
+        type=OrderType.LIMIT,
+        side=passive_side,
+        price=order_price,
+        quantity=Decimal(5),
+        time_in_force="DAY",
+        client_order_id="passive-order-1",
+    )
+    aggressive_order = OrderRequest(
+        user_id=uuid4(),
+        ticker="AAPL",
+        type=OrderType.LIMIT,
+        side=aggressive_side,
+        price=order_price,
+        quantity=Decimal(5),
+        time_in_force="DAY",
+        client_order_id="aggressive-order-1",
+    )
+
+    async def two_orders():
+        yield passive_order
+        yield aggressive_order
+
+    producer = simulator.producers[0]
+    monkeypatch.setattr(producer, "generate_orders_async", two_orders)
+
+    simulator.running = True
+    await simulator._run_producer(producer)
+    await simulator.order_queue.put(None)
+
+    # Move mid far enough to flip live-mid classification for both queued orders.
+    simulator.price_state.prices["AAPL"] = shifted_mid
+    assert simulator._is_passive_limit_order(passive_order) is False
+    assert simulator._is_passive_limit_order(aggressive_order) is True
+
+    session = MagicMock()
+    session.post = MagicMock(
+        side_effect=[
+            _make_response_cm(200, {"id": "gw-passive-id"}),
+            _make_response_cm(200, {"id": "gw-aggressive-id"}),
+        ]
+    )
+
+    await simulator._order_worker(
+        0,
+        lambda order, sess: simulator._send_order_http(order, sess, "http://gw:8000"),
+        session,
+    )
+
+    assert list(simulator._tracked_orders) == [("gw-passive-id", "AAPL")]
+    assert not simulator._order_passive_flags
