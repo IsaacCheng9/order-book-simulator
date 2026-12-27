@@ -3,7 +3,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import InvalidOperation
 from typing import Any
 from uuid import UUID
 
@@ -19,12 +19,21 @@ from redis.asyncio import Redis
 
 from order_book_simulator.common.cache import order_book_cache
 from order_book_simulator.common.events import (
-    MAX_CLIENT_ORDER_ID_LENGTH,
+    DEFAULT_USER_ID,
+    MARKET_DATA_EVENT_SCHEMA_VERSION,
+    MAX_REJECTION_REASON_LENGTH,
     MAX_TICKER_LENGTH,
-    MAX_TIME_IN_FORCE_LENGTH,
+    EventValidationError,
+    validate_market_data_event,
+    validate_order_event,
     validate_schema_version,
 )
-from order_book_simulator.common.models import OrderSide, OrderType
+from order_book_simulator.common.models import (
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    TimeInForce,
+)
 from order_book_simulator.market_data.analytics import MarketDataAnalytics
 from order_book_simulator.matching.matching_engine import MatchingEngine
 from order_book_simulator.matching.order_book import OrderRejectionError
@@ -195,43 +204,6 @@ class OrderConsumer:
             raise ValueError(f"{field} must be a UUID") from exc
 
     @staticmethod
-    def _validate_decimal(value: Any, field: str) -> None:
-        """Validate that a field can be parsed as a decimal value.
-
-        Args:
-            value: The candidate decimal value.
-            field: The source field name used in error messages.
-
-        Raises:
-            TypeError: If the value is null.
-            InvalidOperation: If the value cannot be parsed as a Decimal.
-        """
-        if value is None:
-            raise TypeError(f"{field} must not be null")
-        Decimal(str(value))
-
-    @staticmethod
-    def _parse_gateway_time(order_data: dict[str, Any]) -> datetime:
-        """Parse the gateway timestamp from an order message.
-
-        Args:
-            order_data: The decoded order message.
-
-        Returns:
-            The parsed gateway timestamp.
-
-        Raises:
-            ValueError: If the timestamp is invalid or timezone-naive.
-        """
-        raw_gateway_time = OrderConsumer._require_string(
-            order_data, "gateway_received_at"
-        )
-        gateway_time = datetime.fromisoformat(raw_gateway_time)
-        if gateway_time.tzinfo is None:
-            raise ValueError("gateway_received_at must include a timezone")
-        return gateway_time
-
-    @staticmethod
     def _require_ticker(order_data: dict[str, Any]) -> str:
         """Return a required ticker string bounded by stock.ticker VARCHAR(20)."""
         ticker = OrderConsumer._require_string(order_data, "ticker")
@@ -242,9 +214,10 @@ class OrderConsumer:
     def _validate_order_message(self, order_data: dict[str, Any]) -> datetime:
         """Validate an order message before handing it to the engine.
 
-        This only validates the Kafka envelope and parseable field types.
-        Matching-domain validation belongs to the matching engine so those
-        failures propagate instead of being committed as skipped messages.
+        Delegates envelope validation to ``validate_order_event`` so field
+        parsing and schema checks happen once on the hot path, while keeping
+        matching-domain validation in the matching engine so rejections
+        propagate as ``OrderRejectionError``.
 
         Args:
             order_data: The decoded order message.
@@ -252,45 +225,15 @@ class OrderConsumer:
         Returns:
             The parsed gateway timestamp used for latency logging.
         """
-        validate_schema_version(order_data)
-        self._validate_uuid(self._require_string(order_data, "id"), "id")
-        self._validate_uuid(self._require_string(order_data, "stock_id"), "stock_id")
-        self._require_ticker(order_data)
+        for field in ("id", "stock_id"):
+            raw_value = order_data.get(field)
+            if raw_value is not None and not isinstance(raw_value, str):
+                raise TypeError(f"{field} must be a non-empty string")
         raw_user_id = order_data.get("user_id")
-        if raw_user_id is not None:
-            if not isinstance(raw_user_id, str) or not raw_user_id:
-                raise TypeError("user_id must be a non-empty UUID string")
-            self._validate_uuid(raw_user_id, "user_id")
-        raw_tif = order_data.get("time_in_force")
-        if raw_tif is not None:
-            if not isinstance(raw_tif, str):
-                raise TypeError("time_in_force must be a string or null")
-            if "\x00" in raw_tif:
-                raise ValueError("time_in_force must not contain NUL bytes")
-            if len(raw_tif) > MAX_TIME_IN_FORCE_LENGTH:
-                raise ValueError(
-                    f"time_in_force exceeds maximum length of "
-                    f"{MAX_TIME_IN_FORCE_LENGTH}"
-                )
-        raw_client_order_id = order_data.get("client_order_id")
-        if raw_client_order_id is not None:
-            if not isinstance(raw_client_order_id, str):
-                raise TypeError("client_order_id must be a string or null")
-            if "\x00" in raw_client_order_id:
-                raise ValueError("client_order_id must not contain NUL bytes")
-            if len(raw_client_order_id) > MAX_CLIENT_ORDER_ID_LENGTH:
-                raise ValueError(
-                    f"client_order_id exceeds maximum length of "
-                    f"{MAX_CLIENT_ORDER_ID_LENGTH}"
-                )
-        OrderSide(self._require_string(order_data, "side"))
-        OrderType(self._require_string(order_data, "order_type"))
-        self._validate_decimal(order_data["quantity"], "quantity")
-        if "price" not in order_data:
-            raise KeyError("price")
-        if order_data["price"] is not None:
-            self._validate_decimal(order_data["price"], "price")
-        return self._parse_gateway_time(order_data)
+        if raw_user_id is not None and not isinstance(raw_user_id, str):
+            raise TypeError("user_id must be a non-empty UUID string")
+        validate_order_event(order_data)
+        return datetime.fromisoformat(order_data["gateway_received_at"])
 
     def _validate_cancel_message(self, order_data: dict[str, Any]) -> None:
         """Validate a cancellation message before handing it to the engine.
@@ -392,6 +335,7 @@ class OrderConsumer:
                 await self.matching_engine.process_order(order_data)
             except OrderRejectionError as exc:
                 self._log_rejected_order(message, exc, order_id)
+                await self._publish_rejected_order(order_data, exc, gateway_time)
                 return
             process_time = (datetime.now(UTC) - start_process).total_seconds() * 1000
             total_latency = (datetime.now(UTC) - gateway_time).total_seconds() * 1000
@@ -400,6 +344,98 @@ class OrderConsumer:
                 f"matching_time={process_time:.2f}ms, "
                 f"total_latency={total_latency:.2f}ms"
             )
+
+    def _build_rejected_order_event(
+        self,
+        order_data: dict[str, Any],
+        rejection_reason: str,
+        event_time: datetime,
+    ) -> dict[str, Any] | None:
+        """Build and validate a REJECTED market-data event for DB persistence.
+
+        Returns None if the rejected order envelope lacks valid required DB
+        fields or has values outside PostgreSQL NUMERIC(20, 8) bounds.
+        """
+        raw_user_id = order_data.get("user_id")
+        user_id_str = (
+            str(raw_user_id) if raw_user_id is not None else str(DEFAULT_USER_ID)
+        )
+        raw_side = order_data.get("side")
+        side_str = raw_side.value if isinstance(raw_side, OrderSide) else raw_side
+        raw_type = order_data.get("order_type")
+        type_str = raw_type.value if isinstance(raw_type, OrderType) else raw_type
+        raw_tif = order_data.get("time_in_force")
+        tif_str = raw_tif.value if isinstance(raw_tif, TimeInForce) else raw_tif
+        raw_price = order_data.get("price")
+        price_str = str(raw_price) if raw_price is not None else None
+        raw_quantity = order_data.get("quantity")
+        quantity_str = str(raw_quantity) if raw_quantity is not None else None
+        timestamp_iso = event_time.isoformat()
+        sanitised_reason = rejection_reason.replace("\x00", "")[
+            :MAX_REJECTION_REASON_LENGTH
+        ]
+
+        sequence_number = 0
+        order_books = getattr(self.matching_engine, "order_books", None)
+        if isinstance(order_books, dict):
+            try:
+                stock_uuid = UUID(str(order_data["stock_id"]))
+            except KeyError, ValueError, TypeError:
+                return None
+            existing_book = order_books.get(stock_uuid)
+            if existing_book is not None:
+                sequence_number = existing_book.delta_buffer.current_sequence
+
+        event: dict[str, Any] = {
+            "schema_version": MARKET_DATA_EVENT_SCHEMA_VERSION,
+            "stock_id": str(order_data.get("stock_id", "")),
+            "ticker": order_data.get("ticker"),
+            "timestamp": timestamp_iso,
+            "sequence_number": sequence_number,
+            "trades": [],
+            "order_updates": [
+                {
+                    "id": str(order_data.get("id", "")),
+                    "user_id": user_id_str,
+                    "stock_id": str(order_data.get("stock_id", "")),
+                    "type": type_str,
+                    "side": side_str,
+                    "status": OrderStatus.REJECTED.value,
+                    "price": price_str,
+                    "quantity": quantity_str,
+                    "filled_quantity": "0",
+                    "total_fee": "0",
+                    "time_in_force": tif_str,
+                    "client_order_id": order_data.get("client_order_id"),
+                    "rejection_reason": sanitised_reason,
+                    "created_at": timestamp_iso,
+                    "updated_at": timestamp_iso,
+                }
+            ],
+        }
+        try:
+            return validate_market_data_event(event)
+        except EventValidationError as exc:
+            logger.warning(
+                "Skipping REJECTED order persistence for unpersistable "
+                f"order envelope: order_id={order_data.get('id')!r}, error={exc}"
+            )
+            return None
+
+    async def _publish_rejected_order(
+        self,
+        order_data: dict[str, Any],
+        error: OrderRejectionError,
+        event_time: datetime,
+    ) -> None:
+        """Emit a REJECTED order-update market-data event before commit."""
+        producer = getattr(self.matching_engine, "producer", None)
+        if producer is None or not hasattr(producer, "send_and_wait"):
+            return
+        event = self._build_rejected_order_event(order_data, str(error), event_time)
+        if event is None:
+            return
+        await producer.send_and_wait("market-data", orjson.dumps(event))
 
     def _log_rejected_order(
         self,

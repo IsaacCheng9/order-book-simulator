@@ -10,6 +10,10 @@ from order_book_simulator.ui.components.market_overview import (
     create_auto_refresh_market_overview,
     create_market_overview,
 )
+from order_book_simulator.ui.components.order_blotter import (
+    create_auto_refresh_order_blotter,
+    display_order_blotter,
+)
 from order_book_simulator.ui.components.order_book import (
     create_auto_refresh_order_book,
     display_individual_order_book,
@@ -43,6 +47,7 @@ def main():
             "Market Overview",
             "Individual Order Book",
             "Trade History",
+            "Order Blotter",
             "Submit Order",
         ],
     )
@@ -119,6 +124,12 @@ def main():
             auto_refresh_fragment()
         else:
             display_trade_history()
+    elif navigation == "Order Blotter":
+        if auto_refresh_enabled:
+            auto_refresh_fragment = create_auto_refresh_order_blotter(refresh_interval)
+            auto_refresh_fragment()
+        else:
+            display_order_blotter()
     elif navigation == "Submit Order":
         create_order_form()
 

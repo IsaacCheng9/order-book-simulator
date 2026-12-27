@@ -11,14 +11,21 @@ from uuid import UUID, uuid4
 import orjson
 import pytest
 from aiokafka import AIOKafkaConsumer, ConsumerRecord, TopicPartition
+from sqlalchemy import Enum as SqlEnum
 from sqlalchemy import event as sa_event
 from sqlalchemy import text
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects.postgresql import asyncpg as pg_asyncpg
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from order_book_simulator.database.db_models import Base
+from order_book_simulator.database.db_models import Base, Order
 from order_book_simulator.market_data import db_consumer as db_consumer_module
 from order_book_simulator.market_data.db_consumer import MarketDataDBConsumer
-from order_book_simulator.market_data.persistence import coalesce_order_updates
+from order_book_simulator.market_data.persistence import (
+    _UPSERT_ORDER_SQL,
+    coalesce_order_updates,
+    persist_orders,
+)
 
 
 class StopPolling(Exception):
@@ -1375,3 +1382,393 @@ def test_schema_sql_includes_trades_stock_time_index():
         "CREATE INDEX IF NOT EXISTS idx_trades_stock_time "
         "ON trade(stock_id, trade_time DESC);"
     ) in ddl
+
+
+def test_orm_sql_enum_names_and_rejection_reason_match_schema_sql():
+    """Verify ORM SqlEnum names and rejection_reason column match schema.sql."""
+    schema_path = (
+        Path(__file__).parents[2]
+        / "src"
+        / "order_book_simulator"
+        / "database"
+        / "schema.sql"
+    )
+    ddl = schema_path.read_text(encoding="utf-8")
+    assert "'REJECTED'" in ddl
+    assert "rejection_reason TEXT" in ddl
+
+    type_enum = Order.__table__.c.type.type
+    side_enum = Order.__table__.c.side.type
+    status_enum = Order.__table__.c.status.type
+    assert isinstance(type_enum, SqlEnum)
+    assert isinstance(side_enum, SqlEnum)
+    assert isinstance(status_enum, SqlEnum)
+    assert type_enum.name == "order_type"
+    assert side_enum.name == "order_side"
+    assert status_enum.name == "order_status"
+    assert "REJECTED" in status_enum.enums
+    assert "rejection_reason" in Order.__table__.c
+    assert Order.__table__.c.rejection_reason.nullable is True
+
+    # Verify PostgreSQL and postgresql+asyncpg dialects compile the upsert SQL
+    # cleanly with rejection_reason and PENDING ranked ahead of REJECTED.
+    for dialect in (postgresql.dialect(), pg_asyncpg.dialect()):
+        compiled = _UPSERT_ORDER_SQL.compile(dialect=dialect)
+        sql_str = str(compiled)
+        assert "rejection_reason" in sql_str
+        assert "REJECTED" in sql_str
+        assert "'PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED'" in sql_str
+        status_case = sql_str[sql_str.index("status = CASE") :]
+        assert status_case.index("WHEN order_.status = 'PENDING'") < status_case.index(
+            "WHEN order_.status = 'REJECTED'"
+        )
+        assert compiled.params is not None
+        assert "rejection_reason" in compiled.params
+
+
+def test_coalesce_order_updates_rejected_monotonic_precedence():
+    """Rank REJECTED strictly below PENDING and all other accepted statuses."""
+    stock_id = str(uuid4())
+    user_id = str(uuid4())
+    alt_user_id = str(uuid4())
+    pending_id = str(uuid4())
+    upgraded_id = str(uuid4())
+    filled_id = str(uuid4())
+    partial_id = str(uuid4())
+    cancelled_id = str(uuid4())
+    rejected_only_id = str(uuid4())
+    t0 = "2026-07-26T12:00:00+00:00"
+    t1 = "2026-07-26T12:00:01+00:00"
+    t2 = "2026-07-26T12:00:02+00:00"
+
+    def _base(oid: str) -> dict[str, Any]:
+        return {
+            "id": oid,
+            "user_id": user_id,
+            "stock_id": stock_id,
+            "type": "LIMIT",
+            "side": "BUY",
+            "price": "100.00",
+            "quantity": "10",
+            "total_fee": "0",
+            "time_in_force": "GTC",
+            "client_order_id": "accepted-cid",
+            "created_at": t0,
+        }
+
+    def _conflicting_rejected(oid: str, updated_at: str) -> dict[str, Any]:
+        return {
+            "id": oid,
+            "user_id": alt_user_id,
+            "stock_id": stock_id,
+            "type": "STOP",
+            "side": "SELL",
+            "price": "999.99",
+            "quantity": "99",
+            "filled_quantity": "0",
+            "total_fee": "0",
+            "status": "REJECTED",
+            "time_in_force": "IOC",
+            "client_order_id": "rejected-cid",
+            "rejection_reason": "duplicate bad msg",
+            "created_at": t1,
+            "updated_at": updated_at,
+        }
+
+    coalesced = coalesce_order_updates(
+        [
+            # PENDING followed by conflicting duplicate-ID REJECTED must keep
+            # PENDING status, rejection_reason=None, and all original metadata.
+            {
+                **_base(pending_id),
+                "status": "PENDING",
+                "filled_quantity": "0",
+                "updated_at": t0,
+            },
+            _conflicting_rejected(pending_id, updated_at=t2),
+            # REJECTED (even with later updated_at) followed by PENDING must
+            # upgrade cleanly to PENDING with accepted metadata (no hybrid row).
+            _conflicting_rejected(upgraded_id, updated_at=t2),
+            {
+                **_base(upgraded_id),
+                "status": "PENDING",
+                "filled_quantity": "0",
+                "updated_at": t0,
+            },
+            # FILLED, PARTIALLY_FILLED, and CANCELLED stay protected.
+            {
+                **_base(filled_id),
+                "status": "FILLED",
+                "filled_quantity": "10",
+                "updated_at": t0,
+            },
+            _conflicting_rejected(filled_id, updated_at=t1),
+            {
+                **_base(partial_id),
+                "status": "PARTIALLY_FILLED",
+                "filled_quantity": "4",
+                "updated_at": t0,
+            },
+            _conflicting_rejected(partial_id, updated_at=t1),
+            {
+                **_base(cancelled_id),
+                "status": "CANCELLED",
+                "filled_quantity": "2",
+                "updated_at": t0,
+            },
+            _conflicting_rejected(cancelled_id, updated_at=t1),
+            # Standalone REJECTED preserves its status and reason.
+            {
+                **_base(rejected_only_id),
+                "type": "STOP",
+                "status": "REJECTED",
+                "filled_quantity": "0",
+                "rejection_reason": "STOP orders are not supported.",
+                "updated_at": t0,
+            },
+        ]
+    )
+
+    by_id = {row["order_id"]: row for row in coalesced}
+
+    for protected_id in (pending_id, upgraded_id):
+        row = by_id[UUID(protected_id)]
+        assert row["status"] == "PENDING"
+        assert row["rejection_reason"] is None
+        assert row["user_id"] == UUID(user_id)
+        assert row["type"] == "LIMIT"
+        assert row["side"] == "BUY"
+        assert row["price"] == Decimal("100.00")
+        assert row["quantity"] == Decimal(10)
+        assert row["time_in_force"] == "GTC"
+        assert row["client_order_id"] == "accepted-cid"
+        assert row["created_at"] == datetime.fromisoformat(t0)
+        assert row["updated_at"] == datetime.fromisoformat(t0)
+
+    assert by_id[UUID(filled_id)]["status"] == "FILLED"
+    assert by_id[UUID(filled_id)]["rejection_reason"] is None
+    assert by_id[UUID(filled_id)]["user_id"] == UUID(user_id)
+    assert by_id[UUID(partial_id)]["status"] == "PARTIALLY_FILLED"
+    assert by_id[UUID(partial_id)]["rejection_reason"] is None
+    assert by_id[UUID(partial_id)]["user_id"] == UUID(user_id)
+    assert by_id[UUID(cancelled_id)]["status"] == "CANCELLED"
+    assert by_id[UUID(cancelled_id)]["rejection_reason"] is None
+    assert by_id[UUID(cancelled_id)]["user_id"] == UUID(user_id)
+    assert by_id[UUID(rejected_only_id)]["status"] == "REJECTED"
+    assert (
+        by_id[UUID(rejected_only_id)]["rejection_reason"]
+        == "STOP orders are not supported."
+    )
+
+
+@pytest.mark.asyncio
+async def test_persist_rejected_orders_monotonically_in_sqlite():
+    """Protect PENDING+ from duplicate REJECTED and upgrade REJECTED cleanly."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+
+    @sa_event.listens_for(engine.sync_engine, "connect")
+    def _enable_sqlite_fks(dbapi_connection: Any, connection_record: Any) -> None:
+        del connection_record
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+        session_factory = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+
+        stock_id = uuid4()
+        user_id = uuid4()
+        alt_user_id = uuid4()
+        pending_id = uuid4()
+        upgraded_id = uuid4()
+        rejected_only_id = uuid4()
+        filled_id = uuid4()
+        partial_id = uuid4()
+        cancelled_id = uuid4()
+        t0 = "2026-07-26T12:00:00+00:00"
+        t1 = "2026-07-26T12:00:01+00:00"
+        t2 = "2026-07-26T12:00:02+00:00"
+        now_dt = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+
+        async with session_factory() as session, session.begin():
+            await session.execute(
+                text("""
+                    INSERT INTO stock (
+                        id, ticker, company_name, min_order_size,
+                        max_order_size, price_precision, created_at, updated_at
+                    ) VALUES (
+                        :id, :ticker, :company_name, :min_order_size,
+                        :max_order_size, :price_precision, :created_at, :updated_at
+                    )
+                """),
+                {
+                    "id": stock_id.hex,
+                    "ticker": "AAPL",
+                    "company_name": "Apple Inc.",
+                    "min_order_size": 1,
+                    "max_order_size": 1000,
+                    "price_precision": 2,
+                    "created_at": now_dt,
+                    "updated_at": now_dt,
+                },
+            )
+
+        def _accepted_update(
+            oid: UUID,
+            status: str,
+            filled: str,
+            updated_at: str = t0,
+        ) -> dict[str, Any]:
+            return {
+                "id": str(oid),
+                "user_id": str(user_id),
+                "stock_id": str(stock_id),
+                "type": "LIMIT",
+                "side": "BUY",
+                "status": status,
+                "price": "100.00",
+                "quantity": "10",
+                "filled_quantity": filled,
+                "total_fee": "0",
+                "time_in_force": "GTC",
+                "client_order_id": "accepted-cid",
+                "rejection_reason": None,
+                "created_at": t0,
+                "updated_at": updated_at,
+            }
+
+        def _rejected_update(
+            oid: UUID,
+            reason: str,
+            updated_at: str = t2,
+            total_fee: str = "0",
+        ) -> dict[str, Any]:
+            return {
+                "id": str(oid),
+                "user_id": str(alt_user_id),
+                "stock_id": str(stock_id),
+                "type": "STOP",
+                "side": "SELL",
+                "status": "REJECTED",
+                "price": "999.99",
+                "quantity": "99",
+                "filled_quantity": "0",
+                "total_fee": total_fee,
+                "time_in_force": "IOC",
+                "client_order_id": "rejected-cid",
+                "rejection_reason": reason,
+                "created_at": t1,
+                "updated_at": updated_at,
+            }
+
+        # Batch 1: persist PENDING, FILLED, PARTIALLY_FILLED, CANCELLED, plus
+        # an out-of-order REJECTED (with later updated_at) and a standalone REJECTED.
+        async with session_factory() as session, session.begin():
+            await persist_orders(
+                [
+                    _accepted_update(pending_id, "PENDING", "0", t0),
+                    _accepted_update(filled_id, "FILLED", "10", t0),
+                    _accepted_update(partial_id, "PARTIALLY_FILLED", "4", t0),
+                    _accepted_update(cancelled_id, "CANCELLED", "2", t0),
+                    _rejected_update(
+                        upgraded_id, "out-of-order duplicate", t2, total_fee="5.00"
+                    ),
+                    _rejected_update(
+                        rejected_only_id, "STOP orders are not supported.", t0
+                    ),
+                ],
+                session,
+            )
+
+        # Batch 2: duplicate-ID REJECTED (including a spoofed positive total_fee)
+        # arrives for PENDING/FILLED/PARTIAL/CANCELLED, while the accepted PENDING
+        # arrives for upgraded_id with earlier updated_at.
+        async with session_factory() as session, session.begin():
+            await persist_orders(
+                [
+                    _rejected_update(
+                        pending_id, "duplicate bad msg", t2, total_fee="5.00"
+                    ),
+                    _rejected_update(
+                        filled_id, "duplicate bad msg", t2, total_fee="5.00"
+                    ),
+                    _rejected_update(
+                        partial_id, "duplicate bad msg", t2, total_fee="5.00"
+                    ),
+                    _rejected_update(
+                        cancelled_id, "duplicate bad msg", t2, total_fee="5.00"
+                    ),
+                    _accepted_update(upgraded_id, "PENDING", "0", t0),
+                ],
+                session,
+            )
+
+        async with session_factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT id, user_id, type, side, price, quantity, "
+                            "filled_quantity, total_fee, status, time_in_force, "
+                            "client_order_id, rejection_reason, created_at, "
+                            "updated_at FROM order_"
+                        )
+                    )
+                )
+                .mappings()
+                .all()
+            )
+
+        by_id = {UUID(row["id"]): row for row in rows}
+        expected_created = datetime.fromisoformat(t0).replace(tzinfo=None)
+
+        # Both pending_id (PENDING -> REJECTED) and upgraded_id (REJECTED -> PENDING)
+        # must hold exact accepted metadata with no hybrid fields or reason.
+        for oid in (pending_id, upgraded_id):
+            row = by_id[oid]
+            assert row["status"] == "PENDING"
+            assert row["rejection_reason"] is None
+            assert UUID(row["user_id"]) == user_id
+            assert row["type"] == "LIMIT"
+            assert row["side"] == "BUY"
+            assert Decimal(str(row["price"])) == Decimal("100.00")
+            assert Decimal(str(row["quantity"])) == Decimal(10)
+            assert Decimal(str(row["filled_quantity"])) == Decimal(0)
+            assert Decimal(str(row["total_fee"])) == Decimal(0)
+            assert row["time_in_force"] == "GTC"
+            assert row["client_order_id"] == "accepted-cid"
+            assert datetime.fromisoformat(str(row["created_at"])) == expected_created
+            assert datetime.fromisoformat(str(row["updated_at"])) == expected_created
+
+        for oid, expected_status, expected_filled in (
+            (filled_id, "FILLED", Decimal(10)),
+            (partial_id, "PARTIALLY_FILLED", Decimal(4)),
+            (cancelled_id, "CANCELLED", Decimal(2)),
+        ):
+            row = by_id[oid]
+            assert row["status"] == expected_status
+            assert Decimal(str(row["filled_quantity"])) == expected_filled
+            assert Decimal(str(row["total_fee"])) == Decimal(0)
+            assert row["rejection_reason"] is None
+            assert UUID(row["user_id"]) == user_id
+            assert row["type"] == "LIMIT"
+            assert row["side"] == "BUY"
+            assert Decimal(str(row["price"])) == Decimal("100.00")
+            assert Decimal(str(row["quantity"])) == Decimal(10)
+            assert row["time_in_force"] == "GTC"
+            assert row["client_order_id"] == "accepted-cid"
+            assert datetime.fromisoformat(str(row["created_at"])) == expected_created
+            assert datetime.fromisoformat(str(row["updated_at"])) == expected_created
+
+        assert by_id[rejected_only_id]["status"] == "REJECTED"
+        assert (
+            by_id[rejected_only_id]["rejection_reason"]
+            == "STOP orders are not supported."
+        )
+    finally:
+        await engine.dispose()

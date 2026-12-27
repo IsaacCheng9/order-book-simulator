@@ -9,7 +9,12 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from order_book_simulator.common.models import OrderRequest, OrderSide, OrderType
+from order_book_simulator.common.models import (
+    OrderRequest,
+    OrderSide,
+    OrderType,
+    TimeInForce,
+)
 from order_book_simulator.gateway import validation as validation_module
 from order_book_simulator.gateway.validation import (
     MAX_ORDER_NOTIONAL,
@@ -251,17 +256,79 @@ def test_has_valid_price_precision_handles_extreme_exponent():
     assert _has_valid_price_precision(Decimal("1E+30"), 2) is False
 
 
-def test_order_request_enforces_schema_string_lengths():
-    """Rejects time_in_force and client_order_id values exceeding schema limits."""
-    with pytest.raises(ValidationError):
-        OrderRequest(
+def test_order_request_time_in_force_defaults_and_validation():
+    """Default time_in_force to GTC and reject unknown values."""
+    default_req = _order()
+    assert default_req.time_in_force is TimeInForce.GTC
+
+    for tif in (TimeInForce.GTC, TimeInForce.DAY, TimeInForce.IOC, TimeInForce.FOK):
+        req = OrderRequest(
             user_id=uuid4(),
             ticker="AAPL",
             type=OrderType.LIMIT,
             side=OrderSide.BUY,
             price=Decimal("100.00"),
             quantity=Decimal(10),
-            time_in_force="X" * 21,
+            time_in_force=tif,
+        )
+        assert req.time_in_force is tif
+
+    with pytest.raises(ValidationError):
+        OrderRequest.model_validate(
+            {
+                "user_id": uuid4(),
+                "ticker": "AAPL",
+                "type": OrderType.LIMIT,
+                "side": OrderSide.BUY,
+                "price": Decimal("100.00"),
+                "quantity": Decimal(10),
+                "time_in_force": "INVALID",
+            }
+        )
+
+
+def test_order_request_coerces_explicit_null_time_in_force_to_gtc():
+    """Coerce explicit null time_in_force to GTC while rejecting bad values."""
+    req = OrderRequest.model_validate(
+        {
+            "user_id": uuid4(),
+            "ticker": "AAPL",
+            "type": OrderType.LIMIT,
+            "side": OrderSide.BUY,
+            "price": Decimal("100.00"),
+            "quantity": Decimal(10),
+            "time_in_force": None,
+        }
+    )
+    assert req.time_in_force is TimeInForce.GTC
+
+    with pytest.raises(ValidationError):
+        OrderRequest.model_validate(
+            {
+                "user_id": uuid4(),
+                "ticker": "AAPL",
+                "type": OrderType.LIMIT,
+                "side": OrderSide.BUY,
+                "price": Decimal("100.00"),
+                "quantity": Decimal(10),
+                "time_in_force": "",
+            }
+        )
+
+
+def test_order_request_enforces_schema_string_lengths():
+    """Rejects time_in_force and client_order_id values exceeding schema limits."""
+    with pytest.raises(ValidationError):
+        OrderRequest.model_validate(
+            {
+                "user_id": uuid4(),
+                "ticker": "AAPL",
+                "type": OrderType.LIMIT,
+                "side": OrderSide.BUY,
+                "price": Decimal("100.00"),
+                "quantity": Decimal(10),
+                "time_in_force": "X" * 21,
+            }
         )
 
     with pytest.raises(ValidationError):

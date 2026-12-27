@@ -1,11 +1,13 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from order_book_simulator.database.db_models import Stock, Trade
+from order_book_simulator.common.models import OrderSide, OrderStatus, OrderType
+from order_book_simulator.database.db_models import Order, Stock, Trade
 
 
 async def get_stock_by_ticker(ticker: str, db: AsyncSession) -> Stock | None:
@@ -283,3 +285,92 @@ async def get_global_trade_analytics(
         "max_price": str(row.max_price) if row.max_price is not None else None,
         "vwap": str(vwap) if vwap is not None else None,
     }
+
+
+def _serialise_order_row(order: Order, ticker: str) -> dict[str, Any]:
+    """Serialise an Order ORM row joined with its stock ticker."""
+    order_type = (
+        order.type.value if isinstance(order.type, OrderType) else str(order.type)
+    )
+    order_side = (
+        order.side.value if isinstance(order.side, OrderSide) else str(order.side)
+    )
+    order_status = (
+        order.status.value
+        if isinstance(order.status, OrderStatus)
+        else str(order.status)
+    )
+    return {
+        "order_id": str(order.id),
+        "stock_id": str(order.stock_id),
+        "ticker": ticker,
+        "user_id": str(order.user_id),
+        "type": order_type,
+        "side": order_side,
+        "price": str(order.price) if order.price is not None else None,
+        "quantity": str(order.quantity),
+        "filled_quantity": str(order.filled_quantity),
+        "status": order_status,
+        "time_in_force": order.time_in_force,
+        "rejection_reason": order.rejection_reason,
+        "created_at": order.created_at.isoformat(),
+        "updated_at": order.updated_at.isoformat(),
+    }
+
+
+async def get_order_by_id(
+    order_id: UUID,
+    db: AsyncSession,
+) -> dict[str, Any] | None:
+    """Fetch a single persisted order joined with its stock ticker.
+
+    Args:
+        order_id: The order UUID to look up.
+        db: The database session.
+
+    Returns:
+        A serialised order dictionary, or None if not found.
+    """
+    query = (
+        select(Order, Stock.ticker)
+        .join(Stock, Order.stock_id == Stock.id)
+        .where(Order.id == order_id)
+    )
+    result = await db.execute(query)
+    row = result.first()
+    if row is None:
+        return None
+    order, ticker = row
+    return _serialise_order_row(order, ticker)
+
+
+async def get_orders(
+    db: AsyncSession,
+    *,
+    limit: int = 100,
+    user_id: UUID | None = None,
+    stock_id: UUID | None = None,
+    status: OrderStatus | None = None,
+) -> list[dict[str, Any]]:
+    """List persisted orders newest-first with optional filters.
+
+    Args:
+        db: The database session.
+        limit: Maximum number of orders to return.
+        user_id: Optional user UUID filter.
+        stock_id: Optional stock UUID filter.
+        status: Optional OrderStatus filter.
+
+    Returns:
+        A list of serialised order dictionaries ordered newest-first.
+    """
+    query = select(Order, Stock.ticker).join(Stock, Order.stock_id == Stock.id)
+    if user_id is not None:
+        query = query.where(Order.user_id == user_id)
+    if stock_id is not None:
+        query = query.where(Order.stock_id == stock_id)
+    if status is not None:
+        query = query.where(Order.status == status)
+    query = query.order_by(desc(Order.created_at), desc(Order.id)).limit(limit)
+    result = await db.execute(query)
+    return [_serialise_order_row(order, ticker) for order, ticker in result.all()]

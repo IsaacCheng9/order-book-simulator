@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
+    Text,
     Uuid,
 )
 from sqlalchemy import (
@@ -45,15 +46,18 @@ class Order(Base):
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
     user_id: Mapped[UUID] = mapped_column(Uuid)
     stock_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey("stock.id"))
-    type: Mapped[OrderType] = mapped_column(SqlEnum(OrderType))
-    side: Mapped[OrderSide] = mapped_column(SqlEnum(OrderSide))
-    status: Mapped[OrderStatus] = mapped_column(SqlEnum(OrderStatus))
+    type: Mapped[OrderType] = mapped_column(SqlEnum(OrderType, name="order_type"))
+    side: Mapped[OrderSide] = mapped_column(SqlEnum(OrderSide, name="order_side"))
+    status: Mapped[OrderStatus] = mapped_column(
+        SqlEnum(OrderStatus, name="order_status")
+    )
     price: Mapped[Decimal | None] = mapped_column(DECIMAL(20, 8), nullable=True)
     quantity: Mapped[Decimal] = mapped_column(DECIMAL(20, 8))
     filled_quantity: Mapped[Decimal] = mapped_column(DECIMAL(20, 8))
     total_fee: Mapped[Decimal] = mapped_column(DECIMAL(20, 8))
     time_in_force: Mapped[str | None] = mapped_column(String(20), nullable=True)
     client_order_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 

@@ -11,13 +11,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from order_book_simulator.common.events import DEFAULT_USER_ID
 from order_book_simulator.common.models import OrderStatus, OrderType
 
-# Strict monotonic order for status progression (never regress terminal state).
+# Strict monotonic order for status progression (never regress terminal state
+# and never let a duplicate REJECTED overwrite an accepted/executed order).
 _ORDER_STATUS_RANK: dict[str, int] = {
-    OrderStatus.PENDING.value: 0,
-    OrderStatus.PARTIALLY_FILLED.value: 1,
-    OrderStatus.CANCELLED.value: 2,
-    OrderStatus.FILLED.value: 3,
+    OrderStatus.REJECTED.value: 0,
+    OrderStatus.PENDING.value: 1,
+    OrderStatus.PARTIALLY_FILLED.value: 2,
+    OrderStatus.CANCELLED.value: 3,
+    OrderStatus.FILLED.value: 4,
 }
+_ACCEPTED_STATUSES = frozenset(
+    {
+        OrderStatus.PENDING.value,
+        OrderStatus.PARTIALLY_FILLED.value,
+        OrderStatus.CANCELLED.value,
+        OrderStatus.FILLED.value,
+    }
+)
 
 # Portable ANSI SQL (compatible with both PostgreSQL and SQLite/aiosqlite)
 # using typed bindparams so SQLAlchemy executemany adapts UUID/Decimal/datetime.
@@ -25,33 +35,95 @@ _UPSERT_ORDER_SQL = text("""
     INSERT INTO order_ (
         id, stock_id, side, price, quantity,
         filled_quantity, total_fee, status,
-        time_in_force, client_order_id,
+        time_in_force, client_order_id, rejection_reason,
         created_at, updated_at,
         type, user_id
     )
     VALUES (
         :order_id, :stock_id, :side, :price, :quantity,
         :filled_quantity, :total_fee, :status,
-        :time_in_force, :client_order_id,
+        :time_in_force, :client_order_id, :rejection_reason,
         :created_at, :updated_at,
         :type, :user_id
     )
     ON CONFLICT (id) DO UPDATE SET
-        user_id = EXCLUDED.user_id,
-        type = EXCLUDED.type,
-        side = EXCLUDED.side,
-        price = EXCLUDED.price,
-        quantity = EXCLUDED.quantity,
-        time_in_force = EXCLUDED.time_in_force,
-        client_order_id = EXCLUDED.client_order_id,
-        created_at = EXCLUDED.created_at,
+        stock_id = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.stock_id
+            ELSE EXCLUDED.stock_id
+        END,
+        user_id = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.user_id
+            ELSE EXCLUDED.user_id
+        END,
+        type = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.type
+            ELSE EXCLUDED.type
+        END,
+        side = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.side
+            ELSE EXCLUDED.side
+        END,
+        price = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.price
+            ELSE EXCLUDED.price
+        END,
+        quantity = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.quantity
+            ELSE EXCLUDED.quantity
+        END,
+        time_in_force = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.time_in_force
+            ELSE EXCLUDED.time_in_force
+        END,
+        client_order_id = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.client_order_id
+            ELSE EXCLUDED.client_order_id
+        END,
+        created_at = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.created_at
+            ELSE EXCLUDED.created_at
+        END,
         filled_quantity = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.filled_quantity
+            WHEN order_.status = 'REJECTED'
+                AND EXCLUDED.status IN (
+                    'PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED'
+                )
+                THEN EXCLUDED.filled_quantity
             WHEN order_.filled_quantity IS NULL
                 OR EXCLUDED.filled_quantity > order_.filled_quantity
                 THEN EXCLUDED.filled_quantity
             ELSE order_.filled_quantity
         END,
         total_fee = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.total_fee
+            WHEN order_.status = 'REJECTED'
+                AND EXCLUDED.status IN (
+                    'PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED'
+                )
+                THEN EXCLUDED.total_fee
             WHEN order_.total_fee IS NULL
                 OR EXCLUDED.total_fee > order_.total_fee
                 THEN EXCLUDED.total_fee
@@ -62,12 +134,33 @@ _UPSERT_ORDER_SQL = text("""
             WHEN EXCLUDED.status = 'FILLED' THEN EXCLUDED.status
             WHEN order_.status = 'CANCELLED' THEN order_.status
             WHEN EXCLUDED.status = 'CANCELLED' THEN EXCLUDED.status
-            WHEN order_.status = 'PARTIALLY_FILLED'
-                AND EXCLUDED.status = 'PENDING'
-                THEN order_.status
+            WHEN order_.status = 'PARTIALLY_FILLED' THEN order_.status
+            WHEN EXCLUDED.status = 'PARTIALLY_FILLED' THEN EXCLUDED.status
+            WHEN order_.status = 'PENDING' THEN order_.status
+            WHEN EXCLUDED.status = 'PENDING' THEN EXCLUDED.status
+            WHEN order_.status = 'REJECTED' THEN order_.status
+            WHEN EXCLUDED.status = 'REJECTED' THEN EXCLUDED.status
             ELSE EXCLUDED.status
         END,
+        rejection_reason = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                OR EXCLUDED.status IN (
+                    'PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED'
+                )
+                THEN NULL
+            WHEN EXCLUDED.rejection_reason IS NOT NULL
+                THEN EXCLUDED.rejection_reason
+            ELSE order_.rejection_reason
+        END,
         updated_at = CASE
+            WHEN order_.status IN ('PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED')
+                AND EXCLUDED.status = 'REJECTED'
+                THEN order_.updated_at
+            WHEN order_.status = 'REJECTED'
+                AND EXCLUDED.status IN (
+                    'PENDING', 'PARTIALLY_FILLED', 'CANCELLED', 'FILLED'
+                )
+                THEN EXCLUDED.updated_at
             WHEN order_.updated_at IS NULL
                 OR EXCLUDED.updated_at > order_.updated_at
                 THEN EXCLUDED.updated_at
@@ -169,6 +262,7 @@ def _normalise_order_params(order: dict[str, Any]) -> dict[str, Any]:
         "status": order.get("status", OrderStatus.PENDING.value),
         "time_in_force": order.get("time_in_force"),
         "client_order_id": order.get("client_order_id"),
+        "rejection_reason": order.get("rejection_reason"),
         "created_at": created_at,
         "updated_at": updated_at,
         "type": order.get("type", OrderType.LIMIT.value),
@@ -206,12 +300,29 @@ def coalesce_order_updates(
     coalesced: dict[UUID, dict[str, Any]] = {}
     for order in orders:
         params = _normalise_order_params(order)
+        if params["status"] in _ACCEPTED_STATUSES:
+            params["rejection_reason"] = None
         order_id: UUID = params["order_id"]
         existing = coalesced.get(order_id)
         if existing is None:
             coalesced[order_id] = params
             continue
 
+        if (
+            existing["status"] in _ACCEPTED_STATUSES
+            and params["status"] == OrderStatus.REJECTED.value
+        ):
+            continue
+
+        if (
+            existing["status"] == OrderStatus.REJECTED.value
+            and params["status"] in _ACCEPTED_STATUSES
+        ):
+            # Replace rejected metadata cleanly so no hybrid row is emitted.
+            coalesced[order_id] = params
+            continue
+
+        existing["stock_id"] = params["stock_id"]
         existing["user_id"] = params["user_id"]
         existing["type"] = params["type"]
         existing["side"] = params["side"]
@@ -224,7 +335,12 @@ def coalesce_order_updates(
             existing["filled_quantity"], params["filled_quantity"]
         )
         existing["total_fee"] = max(existing["total_fee"], params["total_fee"])
-        existing["status"] = _merge_order_status(existing["status"], params["status"])
+        merged_status = _merge_order_status(existing["status"], params["status"])
+        existing["status"] = merged_status
+        if merged_status in _ACCEPTED_STATUSES:
+            existing["rejection_reason"] = None
+        elif params["rejection_reason"] is not None:
+            existing["rejection_reason"] = params["rejection_reason"]
         existing["updated_at"] = max(existing["updated_at"], params["updated_at"])
 
     return list(coalesced.values())
