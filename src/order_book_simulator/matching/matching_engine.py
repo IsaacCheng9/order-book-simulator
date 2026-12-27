@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 MAX_MARKET_DATA_MESSAGE_BYTES = 512 * 1024
 
 
+class FencedWriteError(RuntimeError):
+    """Raised when a Redis write is rejected by a newer fencing token."""
+
+
 def _build_market_data_payloads(
     *,
     stock_id: UUID,
@@ -134,9 +138,23 @@ class MatchingEngine:
                 delta messages.
         """
         self.order_books: dict[UUID, OrderBook] = {}
+        self._stock_fence_tokens: dict[UUID, int] = {}
         self.producer: AIOKafkaProducer = kafka_producer
         self.analytics: MarketDataAnalytics = analytics
         self.multicast_publisher: MulticastPublisher | None = multicast_publisher
+
+    def clear_fence_tokens(self) -> None:
+        """Drop all cached per-stock Redis fencing tokens."""
+        self._stock_fence_tokens.clear()
+
+    async def _ensure_fence_token(self, stock_id: UUID) -> tuple[str, int]:
+        """Return the Redis fence key and active fencing token for stock_id."""
+        fence_key = order_book_cache.get_fence_key(stock_id)
+        token = self._stock_fence_tokens.get(stock_id)
+        if token is None:
+            token = await order_book_cache.acquire_fence_token(fence_key)
+            self._stock_fence_tokens[stock_id] = token
+        return fence_key, token
 
     def _publish_deltas_to_multicast(
         self,
@@ -290,7 +308,7 @@ class MatchingEngine:
     async def sync_state_to_cache(
         self,
         should_continue: Callable[[], bool] | None = None,
-    ) -> None:
+    ) -> bool:
         """Sync rebuilt order books, deltas, trades, and depth to Redis.
 
         Called after each committed-offset Kafka replay (on startup and after
@@ -298,27 +316,43 @@ class MatchingEngine:
         bounded recent trades, sequence watermark, and latest analytics depth
         snapshot for every recovered stock, even if Redis started empty. When a
         multicast publisher is configured, also seeds recovered per-symbol
-        sequence numbers.
+        sequence numbers. Acquires a monotonic per-stock fencing token before
+        each write so delayed writes from a revoked consumer cannot overwrite a
+        newer owner's Redis state.
 
         Args:
             should_continue: Optional callback checked before each Redis write
                 and multicast seed to abort immediately on partition
                 revocation.
+
+        Returns:
+            True if every owned stock synced without revocation or fencing
+            rejection, or False if aborted or fenced out.
         """
         for stock_id, order_book in list(self.order_books.items()):
             if not self._is_book_owned(stock_id, order_book, should_continue):
-                break
+                return False
+            fence_key = order_book_cache.get_fence_key(stock_id)
+            fence_token = await order_book_cache.acquire_fence_token(fence_key)
+            if not self._is_book_owned(stock_id, order_book, should_continue):
+                return False
             current_sequence = order_book.delta_buffer.current_sequence
             recent_trades = list(order_book.recent_trades)
-            await order_book_cache.replace_order_book_and_deltas(
+            applied = await order_book_cache.replace_order_book_and_deltas(
                 stock_id,
                 order_book.get_full_snapshot(),
                 order_book.delta_buffer.get_recent_deltas(),
                 current_sequence,
                 trades=recent_trades,
+                fence_key=fence_key,
+                fence_token=fence_token,
             )
-            if not self._is_book_owned(stock_id, order_book, should_continue):
-                break
+            if applied is False or not self._is_book_owned(
+                stock_id, order_book, should_continue
+            ):
+                self._stock_fence_tokens.pop(stock_id, None)
+                return False
+            self._stock_fence_tokens[stock_id] = fence_token
             if current_sequence > 0:
                 last_trade = recent_trades[-1] if recent_trades else None
                 await self.analytics.record_state_from_order_book(
@@ -339,11 +373,12 @@ class MatchingEngine:
                     ask_depth=order_book.total_ask_depth,
                 )
             if not self._is_book_owned(stock_id, order_book, should_continue):
-                break
+                return False
             if self.multicast_publisher is not None and current_sequence > 0:
                 self.multicast_publisher.seed_sequence(
                     order_book.ticker, current_sequence
                 )
+        return True
 
     async def cancel_order(
         self,
@@ -386,12 +421,21 @@ class MatchingEngine:
         deltas = order_book.last_deltas
         snapshot = order_book.get_full_snapshot()
         encoded_deltas = [orjson.dumps(delta.to_dict()) for delta in deltas]
-        await order_book_cache.store_order_book_and_deltas(
+        fence_key, fence_token = await self._ensure_fence_token(stock_id)
+        applied = await order_book_cache.store_order_book_and_deltas(
             stock_id,
             snapshot,
             deltas,
             encoded_deltas=encoded_deltas,
+            fence_key=fence_key,
+            fence_token=fence_token,
         )
+        if applied is False:
+            self._stock_fence_tokens.pop(stock_id, None)
+            raise FencedWriteError(
+                f"Fenced out writing cancel state for stock {stock_id} "
+                f"with stale token {fence_token}"
+            )
         if deltas:
             await order_book_cache.publish_deltas(
                 order_book.ticker,
@@ -463,13 +507,22 @@ class MatchingEngine:
         snapshot = order_book.get_full_snapshot()
         encoded_deltas = [orjson.dumps(delta.to_dict()) for delta in deltas]
         serialised_trades = self._serialise_trades(trades, event_time) if trades else []
-        await order_book_cache.store_order_book_and_deltas(
+        fence_key, fence_token = await self._ensure_fence_token(stock_id)
+        applied = await order_book_cache.store_order_book_and_deltas(
             stock_id,
             snapshot,
             deltas,
             encoded_deltas=encoded_deltas,
             trades=serialised_trades or None,
+            fence_key=fence_key,
+            fence_token=fence_token,
         )
+        if applied is False:
+            self._stock_fence_tokens.pop(stock_id, None)
+            raise FencedWriteError(
+                f"Fenced out writing order state for stock {stock_id} "
+                f"with stale token {fence_token}"
+            )
         if deltas:
             await order_book_cache.publish_deltas(
                 ticker,

@@ -35,13 +35,17 @@ from order_book_simulator.common.models import (
     TimeInForce,
 )
 from order_book_simulator.market_data.analytics import MarketDataAnalytics
-from order_book_simulator.matching.matching_engine import MatchingEngine
+from order_book_simulator.matching.matching_engine import (
+    FencedWriteError,
+    MatchingEngine,
+)
 from order_book_simulator.matching.order_book import OrderRejectionError
 from order_book_simulator.multicast.multicast_publisher import MulticastPublisher
 
 logger = logging.getLogger(__name__)
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MAX_REPLAY_REBALANCE_ATTEMPTS = 3
+CACHE_SYNC_DRAIN_TIMEOUT_SECONDS = 5.0
 
 # Exceptions that indicate the Kafka message cannot be parsed or does
 # not match the consumer envelope contract. These are skipped with
@@ -61,9 +65,12 @@ class _OrderRebalanceListener(ConsumerRebalanceListener):
     def __init__(self, order_consumer: OrderConsumer) -> None:
         self._order_consumer = order_consumer
 
-    def on_partitions_revoked(self, revoked: Any) -> None:
-        """Clear stale in-memory state and mark replay required on revocation."""
+    # aiokafka's abstract stub has no return annotation, but
+    # GroupCoordinator._on_join_prepare explicitly awaits coroutine callbacks.
+    async def on_partitions_revoked(self, revoked: Any) -> None:  # pyrefly: ignore[bad-override]
+        """Clear stale state and drain any active cache sync on revocation."""
         self._order_consumer._handle_partitions_revoked(revoked)
+        await self._order_consumer._drain_cache_sync()
 
     def on_partitions_assigned(self, assigned: Any) -> None:
         """Mark replay required so assigned partitions rebuild before live work."""
@@ -84,6 +91,7 @@ class OrderConsumer:
         session_timeout_ms: int = 10000,
         heartbeat_interval_ms: int = 1000,
         on_ready: Callable[[], Awaitable[Any]] | None = None,
+        cache_sync_drain_timeout_seconds: float = CACHE_SYNC_DRAIN_TIMEOUT_SECONDS,
     ):
         """
         Creates a new order consumer.
@@ -100,6 +108,8 @@ class OrderConsumer:
             heartbeat_interval_ms: Kafka heartbeat interval in milliseconds.
             on_ready: Optional async hook invoked once startup replay completes
                 and before live consumption begins.
+            cache_sync_drain_timeout_seconds: Maximum seconds to wait for an
+                in-flight cache sync to finish during partition revocation.
         """
         self.consumer: AIOKafkaConsumer | None = None
         self.matching_engine = matching_engine
@@ -113,11 +123,40 @@ class OrderConsumer:
         self.session_timeout_ms = session_timeout_ms
         self.heartbeat_interval_ms = heartbeat_interval_ms
         self.on_ready = on_ready
+        self.cache_sync_drain_timeout_seconds = cache_sync_drain_timeout_seconds
         self._rebalance_generation: int = 0
         self._replayed_generation: int = -1
         self._assignment_ready: bool = True
         self._assignment_event: asyncio.Event = asyncio.Event()
         self._assignment_event.set()
+        self._cache_sync_idle: asyncio.Event = asyncio.Event()
+        self._cache_sync_idle.set()
+        self._cache_sync_task: asyncio.Task[Any] | None = None
+
+    def _reset_engine_state(self) -> None:
+        """Clear in-memory order books and any cached Redis fencing tokens."""
+        self.matching_engine.order_books.clear()
+        clear_tokens = getattr(self.matching_engine, "clear_fence_tokens", None)
+        if callable(clear_tokens):
+            clear_tokens()
+
+    async def _drain_cache_sync(self) -> None:
+        """Wait briefly for any in-flight replay cache sync to finish."""
+        if self._cache_sync_idle.is_set():
+            return
+        if self._cache_sync_task is asyncio.current_task():
+            return
+        try:
+            await asyncio.wait_for(
+                self._cache_sync_idle.wait(),
+                timeout=self.cache_sync_drain_timeout_seconds,
+            )
+        except TimeoutError:
+            logger.warning(
+                "Timed out waiting for in-flight cache sync to drain during "
+                "partition revocation; Redis fencing tokens will reject late "
+                "writes."
+            )
 
     def _is_reassignment_in_progress(self) -> bool:
         """Return True while aiokafka reports an unfinished group rebalance."""
@@ -150,7 +189,7 @@ class OrderConsumer:
                 f"Partitions revoked during rebalance: {revoked_sorted}. "
                 "Clearing in-memory order books pending replay."
             )
-            self.matching_engine.order_books.clear()
+            self._reset_engine_state()
 
     def _handle_partitions_assigned(self, assigned: Any) -> None:
         """Require committed-offset replay after a Kafka partition assignment."""
@@ -575,6 +614,10 @@ class OrderConsumer:
                             )
                         except TimeoutError:
                             pass
+                        partitions = sorted(
+                            self.consumer.assignment(),
+                            key=lambda tp: (tp.topic, tp.partition),
+                        )
                     if partitions and self._is_assignment_ready():
                         break
                     prefetched = await self.consumer.getmany(timeout_ms=200)
@@ -595,7 +638,7 @@ class OrderConsumer:
                     f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
                     "retrying."
                 )
-                self.matching_engine.order_books.clear()
+                self._reset_engine_state()
                 continue
             if not partitions:
                 raise RuntimeError(
@@ -618,7 +661,7 @@ class OrderConsumer:
                     f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
                     "restarting replay."
                 )
-                self.matching_engine.order_books.clear()
+                self._reset_engine_state()
                 continue
 
             for tp in partitions:
@@ -650,7 +693,7 @@ class OrderConsumer:
                             f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
                             "restarting replay."
                         )
-                        self.matching_engine.order_books.clear()
+                        self._reset_engine_state()
                         continue
                     baseline_offsets = dict.fromkeys(missing_committed_partitions, 0)
                     await self.consumer.commit(baseline_offsets)
@@ -660,7 +703,7 @@ class OrderConsumer:
                             f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
                             "restarting replay."
                         )
-                        self.matching_engine.order_books.clear()
+                        self._reset_engine_state()
                         continue
 
             replay_targets: list[tuple[TopicPartition, int, int]] = []
@@ -672,7 +715,7 @@ class OrderConsumer:
 
             if not replay_targets:
                 if not self._is_generation_active(target_generation):
-                    self.matching_engine.order_books.clear()
+                    self._reset_engine_state()
                     continue
                 self._replayed_generation = target_generation
                 return
@@ -743,23 +786,29 @@ class OrderConsumer:
                     f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
                     "restarting replay."
                 )
-                self.matching_engine.order_books.clear()
+                self._reset_engine_state()
                 continue
 
-            await self.matching_engine.sync_state_to_cache(
-                should_continue=(
-                    lambda expected_generation=target_generation: (
-                        self._is_generation_active(expected_generation)
+            self._cache_sync_idle.clear()
+            self._cache_sync_task = asyncio.current_task()
+            try:
+                synced = await self.matching_engine.sync_state_to_cache(
+                    should_continue=(
+                        lambda expected_generation=target_generation: (
+                            self._is_generation_active(expected_generation)
+                        )
                     )
                 )
-            )
-            if not self._is_generation_active(target_generation):
+            finally:
+                self._cache_sync_task = None
+                self._cache_sync_idle.set()
+            if synced is False or not self._is_generation_active(target_generation):
                 logger.info(
-                    "Kafka rebalance detected during replay cache sync "
-                    f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
+                    "Kafka rebalance or fencing conflict detected during replay "
+                    f"cache sync (attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
                     "restarting replay."
                 )
-                self.matching_engine.order_books.clear()
+                self._reset_engine_state()
                 continue
 
             self._replayed_generation = target_generation
@@ -769,7 +818,7 @@ class OrderConsumer:
             )
             return
 
-        self.matching_engine.order_books.clear()
+        self._reset_engine_state()
         raise RuntimeError(
             "OrderConsumer replay failed to stabilise after "
             f"{MAX_REPLAY_REBALANCE_ATTEMPTS} rebalance attempts."
@@ -826,7 +875,7 @@ class OrderConsumer:
                 self._replayed_generation != self._rebalance_generation
                 or not self._is_assignment_ready()
             ):
-                self.matching_engine.order_books.clear()
+                self._reset_engine_state()
                 await self._replay_committed_orders()
             if (
                 self._replayed_generation != self._rebalance_generation
@@ -847,10 +896,20 @@ class OrderConsumer:
                             TopicPartition(message.topic, message.partition),
                             message.offset,
                         )
-                    self.matching_engine.order_books.clear()
+                    self._reset_engine_state()
                     await self._replay_committed_orders()
                     continue
-                await self._process_message(message)
+                try:
+                    await self._process_message(message)
+                except FencedWriteError:
+                    if (
+                        self._replayed_generation != self._rebalance_generation
+                        or not self._is_assignment_ready()
+                    ):
+                        self._reset_engine_state()
+                        await self._replay_committed_orders()
+                        continue
+                    raise
                 # Commit only after _process_message returns. Unexpected
                 # exceptions skip this and bubble up, so the message is
                 # reprocessed after the consumer restarts.

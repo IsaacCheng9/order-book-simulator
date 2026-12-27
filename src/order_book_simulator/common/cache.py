@@ -15,18 +15,33 @@ logger = logging.getLogger(__name__)
 MGET_CHUNK_SIZE = 500
 
 # Atomically persist snapshot, unseen deltas, unseen trades, and sequence
-# watermark in one Redis round trip, deduplicating by delta_seq watermark.
+# watermark in one Redis round trip, deduplicating by delta_seq watermark and
+# optionally enforcing a monotonic Redis fencing token. Returns -1 when fenced
+# out, otherwise returns the latest delta sequence watermark.
 _STORE_ORDER_BOOK_AND_DELTAS_LUA = """
 local book_key = KEYS[1]
 local deltas_key = KEYS[2]
 local seq_key = KEYS[3]
 local trades_key = KEYS[4]
+local fence_key = KEYS[5] or ''
 
 local snapshot = ARGV[1]
 local max_delta_history = tonumber(ARGV[2])
 local max_trade_history = tonumber(ARGV[3])
 local num_deltas = tonumber(ARGV[4])
 local num_trades = tonumber(ARGV[5])
+
+local fence_idx = 6 + (2 * num_deltas) + (2 * num_trades)
+local fence_token = tonumber(ARGV[fence_idx]) or 0
+if fence_token > 0 and fence_key ~= '' then
+    local current_fence = tonumber(redis.call('GET', fence_key)) or 0
+    if current_fence > fence_token then
+        return -1
+    end
+    if current_fence < fence_token then
+        redis.call('SET', fence_key, tostring(fence_token))
+    end
+end
 
 local current_seq = tonumber(redis.call('GET', seq_key)) or 0
 local latest_seq = current_seq
@@ -80,6 +95,61 @@ elseif #new_trades > 0 then
 end
 
 return latest_seq
+"""
+
+# Atomically replace snapshot, deltas, optional trades, and sequence watermark
+# in one Redis round trip, guarded by an optional monotonic fencing token.
+# Returns 1 when applied and 0 when rejected by a newer fencing token.
+_REPLACE_ORDER_BOOK_AND_DELTAS_LUA = """
+local book_key = KEYS[1]
+local deltas_key = KEYS[2]
+local seq_key = KEYS[3]
+local trades_key = KEYS[4]
+local fence_key = KEYS[5] or ''
+
+local snapshot = ARGV[1]
+local current_seq = ARGV[2]
+local num_deltas = tonumber(ARGV[3])
+local replace_trades = tonumber(ARGV[4])
+local num_trades = tonumber(ARGV[5])
+local fence_token = tonumber(ARGV[6]) or 0
+
+if fence_token > 0 and fence_key ~= '' then
+    local current_fence = tonumber(redis.call('GET', fence_key)) or 0
+    if current_fence > fence_token then
+        return 0
+    end
+    if current_fence < fence_token then
+        redis.call('SET', fence_key, tostring(fence_token))
+    end
+end
+
+local chunk_size = 500
+redis.call('SET', book_key, snapshot)
+redis.call('DEL', deltas_key)
+if num_deltas > 0 then
+    local delta_start = 7
+    local delta_end = delta_start + num_deltas - 1
+    for i = delta_start, delta_end, chunk_size do
+        local j = math.min(i + chunk_size - 1, delta_end)
+        redis.call('RPUSH', deltas_key, unpack(ARGV, i, j))
+    end
+end
+
+if replace_trades == 1 then
+    redis.call('DEL', trades_key)
+    if num_trades > 0 then
+        local trade_start = 7 + num_deltas
+        local trade_end = trade_start + num_trades - 1
+        for i = trade_start, trade_end, chunk_size do
+            local j = math.min(i + chunk_size - 1, trade_end)
+            redis.call('RPUSH', trades_key, unpack(ARGV, i, j))
+        end
+    end
+end
+
+redis.call('SET', seq_key, tostring(current_seq))
+return 1
 """
 
 # Atomically inspect sequence watermark, list bounds, and bounded tail slice
@@ -203,6 +273,57 @@ class OrderBookCache:
     def _get_delta_seq_key(self, stock_id: UUID) -> str:
         """Gets the Redis key for the current delta sequence number."""
         return f"delta_seq:{stock_id}"
+
+    def get_fence_key(self, stock_id: UUID) -> str:
+        """Return the Redis fencing token key for a stock."""
+        return f"matcher:fence:{stock_id}"
+
+    async def acquire_fence_token(self, fence_key: str) -> int:
+        """Atomically increment and return a monotonic Redis fencing token.
+
+        Args:
+            fence_key: Redis key storing the monotonic fence counter.
+
+        Returns:
+            The newly acquired positive integer fencing token.
+        """
+        if hasattr(self.redis, "incr"):
+            return int(await self.redis.incr(fence_key))  # pyrefly: ignore[not-async]
+        raw = await self.redis.get(fence_key)
+        next_token = (int(raw) if raw else 0) + 1
+        await self.redis.set(fence_key, next_token)
+        return next_token
+
+    def _resolve_fence(
+        self,
+        stock_id: UUID,
+        fence_key: str | None,
+        fence_token: int | None,
+    ) -> tuple[str | None, int | None]:
+        """Validate and normalise optional fencing arguments for cache writes.
+
+        Args:
+            stock_id: The stock UUID used to derive a default fence key when
+                only ``fence_token`` is supplied.
+            fence_key: Optional explicit Redis fencing key.
+            fence_token: Optional positive monotonic fencing token.
+
+        Returns:
+            A ``(fence_key, fence_token)`` pair, or ``(None, None)`` when
+            unfenced.
+
+        Raises:
+            ValueError: If ``fence_key`` is given without ``fence_token`` or if
+                ``fence_token`` is not positive.
+        """
+        if fence_key is None and fence_token is None:
+            return None, None
+        if fence_token is None:
+            raise ValueError("fence_token is required when fence_key is provided")
+        if fence_token <= 0:
+            raise ValueError("fence_token must be positive")
+        resolved_key = fence_key or self.get_fence_key(stock_id)
+        return resolved_key, fence_token
 
     def _get_order_book_key(self, stock_id: UUID) -> str:
         """
@@ -503,7 +624,9 @@ class OrderBookCache:
         *,
         encoded_deltas: list[bytes] | None = None,
         trades: list[dict[str, Any]] | None = None,
-    ) -> None:
+        fence_key: str | None = None,
+        fence_token: int | None = None,
+    ) -> bool:
         """Atomically persist snapshot, unseen deltas, unseen trades, and seq.
 
         Writing the snapshot, delta list, trade list, and sequence watermark
@@ -519,7 +642,17 @@ class OrderBookCache:
             encoded_deltas: Optional pre-encoded JSON bytes aligned 1:1 with
                 ``deltas``.
             trades: Optional trade records emitted by the matching step.
+            fence_key: Optional Redis key storing the active fencing token.
+            fence_token: Optional monotonic fencing token required to be at
+                least the current value stored at ``fence_key``.
+
+        Returns:
+            True if the write was applied, or False if rejected by a newer
+            fencing token.
         """
+        resolved_fence_key, resolved_fence_token = self._resolve_fence(
+            stock_id, fence_key, fence_token
+        )
         book_key = self._get_order_book_key(stock_id)
         deltas_key = self._get_deltas_key(stock_id)
         seq_key = self._get_delta_seq_key(stock_id)
@@ -531,7 +664,8 @@ class OrderBookCache:
             self._pair_trades_with_sequences(deltas, trade_list) if trade_list else []
         )
 
-        # Real Redis: execute watermark check and all writes in one Lua call.
+        # Real Redis: execute fence/watermark checks and all writes in one Lua
+        # call.
         if isinstance(self.redis, Redis):
             raw_deltas = (
                 encoded_deltas
@@ -551,16 +685,17 @@ class OrderBookCache:
             for trade_seq, trade in paired_trades:
                 args.append(trade_seq)
                 args.append(orjson.dumps(trade, default=str))
-            await self.redis.eval(  # pyrefly: ignore[not-async]
+            keys: list[str] = [book_key, deltas_key, seq_key, trades_key]
+            if resolved_fence_key is not None and resolved_fence_token is not None:
+                keys.append(resolved_fence_key)
+                args.append(resolved_fence_token)
+            result = await self.redis.eval(  # pyrefly: ignore[not-async]
                 _STORE_ORDER_BOOK_AND_DELTAS_LUA,
-                4,
-                book_key,
-                deltas_key,
-                seq_key,
-                trades_key,
+                len(keys),
+                *keys,
                 *args,
             )
-            return
+            return int(result) != -1
 
         new_deltas: list[Delta] = []
         serialised_deltas: list[bytes] = []
@@ -589,12 +724,26 @@ class OrderBookCache:
 
         clear_trades = self.max_trade_history == 0
         if not new_deltas and not serialised_trades and not clear_trades:
+            if resolved_fence_key is not None and resolved_fence_token is not None:
+                raw_fence = await self.redis.get(resolved_fence_key)
+                current_fence = int(raw_fence) if raw_fence else 0
+                if current_fence > resolved_fence_token:
+                    return False
+                if current_fence < resolved_fence_token:
+                    await self.redis.set(resolved_fence_key, resolved_fence_token)
             await self.redis.set(book_key, serialised_snapshot)
-            return
+            return True
 
         latest_seq = new_deltas[-1].sequence_number if new_deltas else None
         if hasattr(self.redis, "pipeline"):
             async with self.redis.pipeline(transaction=True) as pipe:
+                if resolved_fence_key is not None and resolved_fence_token is not None:
+                    raw_fence = await self.redis.get(resolved_fence_key)
+                    current_fence = int(raw_fence) if raw_fence else 0
+                    if current_fence > resolved_fence_token:
+                        return False
+                    if current_fence < resolved_fence_token:
+                        pipe.set(resolved_fence_key, resolved_fence_token)
                 pipe.set(book_key, serialised_snapshot)
                 if serialised_deltas:
                     pipe.rpush(deltas_key, *serialised_deltas)
@@ -608,6 +757,13 @@ class OrderBookCache:
                     pipe.set(seq_key, latest_seq)
                 await pipe.execute()
         else:
+            if resolved_fence_key is not None and resolved_fence_token is not None:
+                raw_fence = await self.redis.get(resolved_fence_key)
+                current_fence = int(raw_fence) if raw_fence else 0
+                if current_fence > resolved_fence_token:
+                    return False
+                if current_fence < resolved_fence_token:
+                    await self.redis.set(resolved_fence_key, resolved_fence_token)
             await self.redis.set(book_key, serialised_snapshot)
             if serialised_deltas:
                 await self.redis.rpush(deltas_key, *serialised_deltas)  # pyrefly: ignore[not-async]
@@ -619,6 +775,7 @@ class OrderBookCache:
                 await self.redis.ltrim(trades_key, -self.max_trade_history, -1)  # pyrefly: ignore[not-async]
             if latest_seq is not None:
                 await self.redis.set(seq_key, latest_seq)
+        return True
 
     async def replace_order_book_and_deltas(
         self,
@@ -628,7 +785,9 @@ class OrderBookCache:
         current_sequence: int,
         *,
         trades: list[dict[str, Any]] | None = None,
-    ) -> None:
+        fence_key: str | None = None,
+        fence_token: int | None = None,
+    ) -> bool:
         """Atomically replace snapshot, deltas, optional trades, and seq.
 
         Args:
@@ -638,7 +797,17 @@ class OrderBookCache:
             current_sequence: Current monotonic sequence number for the stock.
             trades: Optional bounded recent trades to restore atomically.
                 When ``None``, the existing trade key is left untouched.
+            fence_key: Optional Redis key storing the active fencing token.
+            fence_token: Optional monotonic fencing token required to be at
+                least the current value stored at ``fence_key``.
+
+        Returns:
+            True if the replacement was applied, or False if rejected by a
+            newer fencing token.
         """
+        resolved_fence_key, resolved_fence_token = self._resolve_fence(
+            stock_id, fence_key, fence_token
+        )
         book_key = self._get_order_book_key(stock_id)
         deltas_key = self._get_deltas_key(stock_id)
         seq_key = self._get_delta_seq_key(stock_id)
@@ -654,8 +823,42 @@ class OrderBookCache:
             serialised_trades = [
                 orjson.dumps(trade, default=str) for trade in bounded_trades
             ]
+
+        if isinstance(self.redis, Redis):
+            keys: list[str] = [book_key, deltas_key, seq_key, trades_key]
+            token_arg = 0
+            if resolved_fence_key is not None and resolved_fence_token is not None:
+                keys.append(resolved_fence_key)
+                token_arg = resolved_fence_token
+            replace_trades_flag = 1 if serialised_trades is not None else 0
+            trade_payloads = serialised_trades if serialised_trades is not None else []
+            args: list[Any] = [
+                serialised_snapshot,
+                current_sequence,
+                len(serialised_deltas),
+                replace_trades_flag,
+                len(trade_payloads),
+                token_arg,
+                *serialised_deltas,
+                *trade_payloads,
+            ]
+            applied = await self.redis.eval(  # pyrefly: ignore[not-async]
+                _REPLACE_ORDER_BOOK_AND_DELTAS_LUA,
+                len(keys),
+                *keys,
+                *args,
+            )
+            return bool(applied)
+
         if hasattr(self.redis, "pipeline"):
             async with self.redis.pipeline(transaction=True) as pipe:
+                if resolved_fence_key is not None and resolved_fence_token is not None:
+                    raw_fence = await self.redis.get(resolved_fence_key)
+                    current_fence = int(raw_fence) if raw_fence else 0
+                    if current_fence > resolved_fence_token:
+                        return False
+                    if current_fence < resolved_fence_token:
+                        pipe.set(resolved_fence_key, resolved_fence_token)
                 pipe.set(book_key, serialised_snapshot)
                 pipe.delete(deltas_key)
                 if serialised_deltas:
@@ -667,6 +870,13 @@ class OrderBookCache:
                 pipe.set(seq_key, current_sequence)
                 await pipe.execute()
         else:
+            if resolved_fence_key is not None and resolved_fence_token is not None:
+                raw_fence = await self.redis.get(resolved_fence_key)
+                current_fence = int(raw_fence) if raw_fence else 0
+                if current_fence > resolved_fence_token:
+                    return False
+                if current_fence < resolved_fence_token:
+                    await self.redis.set(resolved_fence_key, resolved_fence_token)
             await self.redis.set(book_key, serialised_snapshot)
             await self.redis.delete(deltas_key)
             if serialised_deltas:
@@ -676,6 +886,7 @@ class OrderBookCache:
                 if serialised_trades:
                     await self.redis.rpush(trades_key, *serialised_trades)  # pyrefly: ignore[not-async]
             await self.redis.set(seq_key, current_sequence)
+        return True
 
     async def replace_deltas(
         self,

@@ -1,3 +1,5 @@
+import asyncio
+import inspect
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, ClassVar, cast
@@ -12,7 +14,10 @@ from aiokafka.consumer.subscription_state import SubscriptionState
 from order_book_simulator.common.cache import order_book_cache
 from order_book_simulator.market_data.analytics import MarketDataAnalytics
 from order_book_simulator.matching import order_consumer as order_consumer_module
-from order_book_simulator.matching.matching_engine import MatchingEngine
+from order_book_simulator.matching.matching_engine import (
+    FencedWriteError,
+    MatchingEngine,
+)
 from order_book_simulator.matching.order_consumer import OrderConsumer
 from order_book_simulator.multicast.multicast_publisher import MulticastPublisher
 
@@ -351,8 +356,10 @@ async def test_crash_and_restart_matches_uninterrupted_run(
         snapshot: dict[str, Any],
         deltas: list[Any],
         **kwargs: Any,
-    ) -> None:
-        await original_store_book_and_deltas(stock_id, snapshot, deltas, **kwargs)
+    ) -> bool:
+        applied = await original_store_book_and_deltas(
+            stock_id, snapshot, deltas, **kwargs
+        )
         if stock_id == aapl_id:
             aapl_calls["store_order_book_and_deltas"] += 1
             if (
@@ -360,6 +367,7 @@ async def test_crash_and_restart_matches_uninterrupted_run(
                 and aapl_calls["store_order_book_and_deltas"] == 4
             ):
                 raise RuntimeError("injected crash after store_order_book_and_deltas")
+        return applied
 
     if crash_point == "after_store_order_book_and_deltas":
         monkeypatch.setattr(
@@ -863,7 +871,7 @@ async def test_mid_run_rebalance_replays_committed_offsets_before_live_messages(
                 and self.listener is not None
             ):
                 self._triggered_rebalance = True
-                self.listener.on_partitions_revoked({self._cluster.tp})
+                await self.listener.on_partitions_revoked({self._cluster.tp})
                 self.listener.on_partitions_assigned({self._cluster.tp})
             return await super().__anext__()
 
@@ -1061,7 +1069,7 @@ async def test_mid_replay_rebalance_restarts_replay_before_on_ready(
                 and self.listener is not None
             ):
                 self._rebalanced = True
-                self.listener.on_partitions_revoked({self._cluster.tp})
+                await self.listener.on_partitions_revoked({self._cluster.tp})
                 self.listener.on_partitions_assigned({self._cluster.tp})
                 # Mirror aiokafka resetting the fetch cursor to committed_offset.
                 self._cursor = self._cluster.committed_offset or 0
@@ -1168,7 +1176,7 @@ async def test_unstable_mid_replay_rebalances_fail_closed_before_on_ready(
         async def getmany(self, *partitions, timeout_ms=0, max_records=None):
             del timeout_ms, max_records
             if self.listener is not None:
-                self.listener.on_partitions_revoked({self._cluster.tp})
+                await self.listener.on_partitions_revoked({self._cluster.tp})
                 self.listener.on_partitions_assigned({self._cluster.tp})
             self._cursor = self._cluster.committed_offset or 0
             tp = partitions[0] if partitions else self._cluster.tp
@@ -1257,10 +1265,10 @@ async def test_delayed_assignment_with_listener_replays_once_without_redundant_p
     sync_calls = 0
     original_sync = engine.sync_state_to_cache
 
-    async def spy_sync(*args: Any, **kwargs: Any) -> None:
+    async def spy_sync(*args: Any, **kwargs: Any) -> bool:
         nonlocal sync_calls
         sync_calls += 1
-        await original_sync(*args, **kwargs)
+        return await original_sync(*args, **kwargs)
 
     monkeypatch.setattr(engine, "sync_state_to_cache", spy_sync)
 
@@ -1389,15 +1397,18 @@ async def test_rebalance_during_cache_sync_retries_without_dict_mutation_error(
         deltas: list[Any],
         current_sequence: int,
         **kwargs: Any,
-    ) -> None:
+    ) -> bool:
         nonlocal replace_calls, rebalanced
         replace_calls += 1
-        await original_replace(stock_id, snapshot, deltas, current_sequence, **kwargs)
+        applied = await original_replace(
+            stock_id, snapshot, deltas, current_sequence, **kwargs
+        )
         if not rebalanced:
             rebalanced = True
             assert consumer is not None
             consumer._handle_partitions_revoked({cluster.tp})
             consumer._handle_partitions_assigned({cluster.tp})
+        return applied
 
     monkeypatch.setattr(
         order_book_cache,
@@ -1479,7 +1490,7 @@ async def test_rebalance_during_replay_preflight_retries_cleanly(
                 and self.listener is not None
             ):
                 self._rebalanced = True
-                self.listener.on_partitions_revoked({self._cluster.tp})
+                await self.listener.on_partitions_revoked({self._cluster.tp})
                 self.listener.on_partitions_assigned({self._cluster.tp})
             return result
 
@@ -1497,7 +1508,7 @@ async def test_rebalance_during_replay_preflight_retries_cleanly(
                 and self.listener is not None
             ):
                 self._rebalanced = True
-                self.listener.on_partitions_revoked({self._cluster.tp})
+                await self.listener.on_partitions_revoked({self._cluster.tp})
                 self.listener.on_partitions_assigned({self._cluster.tp})
 
     PreflightRebalancingConsumer.cluster = cluster
@@ -1706,10 +1717,12 @@ async def test_revocation_during_cache_sync_does_not_overwrite_new_owner_redis_s
         deltas: list[Any],
         current_sequence: int,
         **kwargs: Any,
-    ) -> None:
+    ) -> bool:
         nonlocal revoked
         consumer1_replaced_stocks.append(stock_id)
-        await original_replace(stock_id, snapshot, deltas, current_sequence, **kwargs)
+        applied = await original_replace(
+            stock_id, snapshot, deltas, current_sequence, **kwargs
+        )
         if not revoked:
             revoked = True
             # Revoke both partitions, hand tp1 (MSFT) to consumer 2, and
@@ -1720,6 +1733,7 @@ async def test_revocation_during_cache_sync_does_not_overwrite_new_owner_redis_s
             # Consumer 2 advances MSFT in Redis to sequence 5.
             await original_replace(msft_id, new_owner_msft_snapshot, [], 5)
             consumer._handle_partitions_assigned({tp0})
+        return applied
 
     monkeypatch.setattr(
         order_book_cache,
@@ -2077,9 +2091,11 @@ async def test_revocation_with_stale_subscription_assignment_waits_before_on_rea
                 assert self.assignment() == {self._cluster.tp}
                 events.append("revoked")
                 if self._subscription.listener is not None:
-                    self._subscription.listener.on_partitions_revoked(
+                    res = self._subscription.listener.on_partitions_revoked(
                         {self._cluster.tp}
                     )
+                    if inspect.isawaitable(res):
+                        await res
             return offset
 
         async def getmany(self, *partitions, timeout_ms=0, max_records=None):
@@ -2155,9 +2171,11 @@ async def test_unfinished_reassignment_fails_closed_without_calling_on_ready(
                 self._revoked_once = True
                 self._subscription.begin_reassignment()
                 if self._subscription.listener is not None:
-                    self._subscription.listener.on_partitions_revoked(
+                    res = self._subscription.listener.on_partitions_revoked(
                         {self._cluster.tp}
                     )
+                    if inspect.isawaitable(res):
+                        await res
             return offset
 
         async def getmany(self, *partitions, timeout_ms=0, max_records=None):
@@ -2176,3 +2194,339 @@ async def test_unfinished_reassignment_fails_closed_without_calling_on_ready(
         await OrderConsumer(matching_engine=engine, on_ready=on_ready).start()
 
     on_ready.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_two_consumer_delayed_cache_sync_is_fenced_out_by_new_owner(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Fence out an in-flight replace_order_book_and_deltas after handoff."""
+    msft_id = uuid4()
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    bid_1_id = str(uuid4())
+    bid_2_id = str(uuid4())
+    bid_3_id = str(uuid4())
+    bid_4_id = str(uuid4())
+
+    cluster = InMemoryKafkaCluster()
+    # Offset 0 (committed): MSFT bid #1 -> seq 1.
+    for idx, (oid, price, qty) in enumerate(
+        [
+            (bid_1_id, "200.00", "15"),
+            (bid_2_id, "201.00", "20"),
+            (bid_3_id, "202.00", "25"),
+            (bid_4_id, "203.00", "30"),
+        ]
+    ):
+        cluster.append(
+            {
+                "type": "order",
+                "id": oid,
+                "stock_id": str(msft_id),
+                "ticker": "MSFT",
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": price,
+                "quantity": qty,
+                "gateway_received_at": (base + timedelta(seconds=idx)).isoformat(),
+            }
+        )
+    # Offset 4 (live): cancel bid #4 -> advances MSFT to seq 5.
+    cluster.append(
+        {
+            "type": "cancel",
+            "order_id": bid_4_id,
+            "stock_id": str(msft_id),
+            "ticker": "MSFT",
+            "cancelled_at": (base + timedelta(seconds=4)).isoformat(),
+        }
+    )
+    cluster.committed_offset = 1
+
+    active_owner: dict[str, int] = {"consumer_id": 1}
+    consumer_counter = {"next": 0}
+
+    class OwnershipAwareConsumer(ReplayableKafkaConsumer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            consumer_counter["next"] += 1
+            self.consumer_id = consumer_counter["next"]
+            self.listener: Any = None
+
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del topics, pattern
+            self.listener = listener
+
+        def assignment(self) -> set[TopicPartition]:
+            if active_owner["consumer_id"] == self.consumer_id:
+                return {self._cluster.tp}
+            return set()
+
+        async def start(self) -> None:
+            await super().start()
+            if self.listener is not None and self.assignment():
+                self.listener.on_partitions_assigned(self.assignment())
+
+    OwnershipAwareConsumer.cluster = cluster
+    OwnershipAwareConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", OwnershipAwareConsumer
+    )
+
+    analytics1 = MarketDataAnalytics(order_book_cache.redis)
+    analytics1_spy = AsyncMock(wraps=analytics1.record_state_from_order_book)
+    monkeypatch.setattr(analytics1, "record_state_from_order_book", analytics1_spy)
+    multicast1 = MagicMock(spec=MulticastPublisher)
+    engine1 = MatchingEngine(
+        AsyncMock(),
+        analytics1,
+        multicast_publisher=cast(MulticastPublisher, multicast1),
+    )
+    consumer1 = OrderConsumer(matching_engine=engine1)
+
+    analytics2 = MarketDataAnalytics(order_book_cache.redis)
+    multicast2 = MagicMock(spec=MulticastPublisher)
+    engine2 = MatchingEngine(
+        AsyncMock(),
+        analytics2,
+        multicast_publisher=cast(MulticastPublisher, multicast2),
+    )
+    consumer2 = OrderConsumer(matching_engine=engine2)
+
+    consumer1_suspended = asyncio.Event()
+    resume_consumer1_write = asyncio.Event()
+    original_replace = order_book_cache.replace_order_book_and_deltas
+    suspended_once = False
+
+    async def suspending_replace(
+        stock_id: UUID,
+        snapshot: dict[str, Any],
+        deltas: list[Any],
+        current_sequence: int,
+        **kwargs: Any,
+    ) -> bool:
+        nonlocal suspended_once
+        if (
+            not suspended_once
+            and stock_id == msft_id
+            and kwargs.get("fence_token") == 1
+        ):
+            suspended_once = True
+            consumer1_suspended.set()
+            await resume_consumer1_write.wait()
+        return await original_replace(
+            stock_id, snapshot, deltas, current_sequence, **kwargs
+        )
+
+    monkeypatch.setattr(
+        order_book_cache,
+        "replace_order_book_and_deltas",
+        suspending_replace,
+    )
+
+    # Start Consumer 1 and pause it mid-flight inside replace_order_book_and_deltas.
+    task1 = asyncio.create_task(consumer1.start())
+    await asyncio.wait_for(consumer1_suspended.wait(), timeout=2.0)
+
+    # Transfer partition ownership to Consumer 2; Consumer 2 replays offset 0
+    # (acquiring fence_token=2) and processes live orders + cancel up to seq 5.
+    active_owner["consumer_id"] = 2
+    await consumer2.start()
+
+    owner2_snapshot = await order_book_cache.get_order_book(msft_id)
+    assert owner2_snapshot is not None
+    assert await order_book_cache.get_current_delta_sequence_number(msft_id) == 5
+    owner2_stream = await order_book_cache.redis.xrange(
+        f"market_data:{msft_id}", min="-", max="+"
+    )
+    assert [entry[1]["sequence_number"] for entry in owner2_stream][-1] == "5"
+
+    # Now resume Consumer 1's stale in-flight write (fence_token=1).
+    resume_consumer1_write.set()
+    with pytest.raises(RuntimeError, match="no assigned partitions"):
+        await task1
+
+    # Redis must still hold Consumer 2's seq 5 snapshot and contiguous deltas.
+    assert await order_book_cache.get_current_delta_sequence_number(msft_id) == 5
+    assert await order_book_cache.get_order_book(msft_id) == owner2_snapshot
+    stored_deltas = await order_book_cache.get_deltas_since(msft_id, 0)
+    assert stored_deltas is not None
+    assert [d["sequence_number"] for d in stored_deltas] == [1, 2, 3, 4, 5]
+
+    # Consumer 1 must NOT have seeded multicast or written analytics for MSFT.
+    multicast1.seed_sequence.assert_not_called()
+    analytics1_spy.assert_not_awaited()
+    final_stream = await order_book_cache.redis.xrange(
+        f"market_data:{msft_id}", min="-", max="+"
+    )
+    assert final_stream == owner2_stream
+
+
+@pytest.mark.asyncio
+async def test_on_partitions_revoked_drains_inflight_cache_sync_before_returning(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Await in-flight replay cache sync completion inside on_partitions_revoked."""
+    stock_id = uuid4()
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    cluster = InMemoryKafkaCluster()
+    cluster.append(
+        {
+            "type": "order",
+            "id": str(uuid4()),
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "price": "100.00",
+            "quantity": "10",
+            "gateway_received_at": base.isoformat(),
+        }
+    )
+    cluster.committed_offset = 1
+
+    listener_holder: dict[str, Any] = {}
+
+    class CapturingListenerConsumer(ReplayableKafkaConsumer):
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del topics, pattern
+            listener_holder["listener"] = listener
+
+        async def start(self) -> None:
+            await super().start()
+            if "listener" in listener_holder:
+                listener_holder["listener"].on_partitions_assigned({self._cluster.tp})
+
+    CapturingListenerConsumer.cluster = cluster
+    CapturingListenerConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", CapturingListenerConsumer
+    )
+
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    consumer = OrderConsumer(
+        matching_engine=engine,
+        cache_sync_drain_timeout_seconds=2.0,
+    )
+
+    in_sync = asyncio.Event()
+    release_sync = asyncio.Event()
+    original_replace = order_book_cache.replace_order_book_and_deltas
+    blocked_once = False
+
+    async def blocking_replace(
+        s_id: UUID,
+        snapshot: dict[str, Any],
+        deltas: list[Any],
+        current_sequence: int,
+        **kwargs: Any,
+    ) -> bool:
+        nonlocal blocked_once
+        if not blocked_once:
+            blocked_once = True
+            in_sync.set()
+            await release_sync.wait()
+        return await original_replace(
+            s_id, snapshot, deltas, current_sequence, **kwargs
+        )
+
+    monkeypatch.setattr(
+        order_book_cache, "replace_order_book_and_deltas", blocking_replace
+    )
+
+    start_task = asyncio.create_task(consumer.start())
+    await asyncio.wait_for(in_sync.wait(), timeout=2.0)
+
+    # Trigger revocation from a separate task (mirroring aiokafka coordinator).
+    revoke_task = asyncio.create_task(
+        listener_holder["listener"].on_partitions_revoked({cluster.tp})
+    )
+    await asyncio.sleep(0)
+    # Revocation immediately marks assignment unready, and waits for sync drain.
+    assert consumer._assignment_ready is False
+    assert revoke_task.done() is False
+
+    # Releasing the in-flight Redis write lets sync exit and unblocks revocation.
+    release_sync.set()
+    await asyncio.wait_for(revoke_task, timeout=2.0)
+
+    # Reassign so start_task finishes cleanly on retry.
+    listener_holder["listener"].on_partitions_assigned({cluster.tp})
+    await asyncio.wait_for(start_task, timeout=2.0)
+    assert await order_book_cache.get_current_delta_sequence_number(stock_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_live_order_with_stale_fence_token_raises_without_mutating_redis():
+    """Reject a live write when a newer owner already incremented the fence."""
+    stock_id = uuid4()
+    producer = AsyncMock()
+    analytics = MarketDataAnalytics(order_book_cache.redis)
+    multicast = MagicMock(spec=MulticastPublisher)
+    engine = MatchingEngine(
+        producer,
+        analytics,
+        multicast_publisher=cast(MulticastPublisher, multicast),
+    )
+
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    await engine.process_order(
+        {
+            "id": str(uuid4()),
+            "stock_id": str(stock_id),
+            "ticker": "MSFT",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "price": "200.00",
+            "quantity": "10",
+            "gateway_received_at": base.isoformat(),
+        }
+    )
+    assert producer.send_and_wait.await_count == 1
+    assert await order_book_cache.get_current_delta_sequence_number(stock_id) == 1
+
+    # Simulate a new owner acquiring a higher fence token and writing seq 5.
+    fence_key = order_book_cache.get_fence_key(stock_id)
+    new_token = await order_book_cache.acquire_fence_token(fence_key)
+    assert new_token == 2
+    new_owner_snapshot = {
+        "bids": [{"price": "205.00", "quantity": "40", "order_count": 2}],
+        "asks": [],
+    }
+    assert (
+        await order_book_cache.replace_order_book_and_deltas(
+            stock_id,
+            new_owner_snapshot,
+            [],
+            current_sequence=5,
+            fence_key=fence_key,
+            fence_token=new_token,
+        )
+        is True
+    )
+
+    # Old engine still holds token 1; its next live write must fail closed.
+    producer.send_and_wait.reset_mock()
+    multicast.send.reset_mock()
+    with pytest.raises(FencedWriteError, match="Fenced out"):
+        await engine.process_order(
+            {
+                "id": str(uuid4()),
+                "stock_id": str(stock_id),
+                "ticker": "MSFT",
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": "199.00",
+                "quantity": "5",
+                "gateway_received_at": (base + timedelta(seconds=1)).isoformat(),
+            }
+        )
+
+    assert await order_book_cache.get_current_delta_sequence_number(stock_id) == 5
+    assert await order_book_cache.get_order_book(stock_id) == new_owner_snapshot
+    producer.send_and_wait.assert_not_awaited()
+    multicast.send.assert_not_called()
