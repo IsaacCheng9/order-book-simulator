@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
@@ -8,6 +9,7 @@ from order_book_simulator.common.events import (
     EVENT_SCHEMA_VERSION,
     EventValidationError,
     validate_market_data_event,
+    validate_numeric_20_8,
     validate_schema_version,
 )
 
@@ -101,6 +103,48 @@ def test_validate_market_data_event_accepts_valid_v1_and_market_order():
     assert validate_market_data_event(event) is event
 
 
+def test_validate_market_data_event_accepts_omitted_bids_and_asks():
+    """Accept compact events omitting bids and asks while validating when present."""
+    event = _valid_event()
+    event.pop("bids")
+    event.pop("asks")
+    assert validate_market_data_event(event) is event
+
+
+@pytest.mark.parametrize(
+    "raw_value,expected",
+    [
+        ("100.000000000", "100"),
+        ("100.1234567800", "100.12345678"),
+        ("0.000000010", "0.00000001"),
+        ("100." + "0" * 32, "100"),
+    ],
+)
+def test_validate_numeric_20_8_normalises_trailing_fractional_zeros(
+    raw_value: str, expected: str
+):
+    """Accept trailing fractional zeros when the canonical value fits NUMERIC(20, 8)."""
+    assert validate_numeric_20_8(raw_value, "price") == Decimal(expected)
+
+
+@pytest.mark.parametrize(
+    "raw_value",
+    [
+        "0E-9",
+        "0e-20000",
+        "0E+999999999999",
+        "1E+30",
+        "1.00000000000000000000000000000001",
+    ],
+)
+def test_validate_numeric_20_8_rejects_out_of_range_exponents_and_precision(
+    raw_value: str,
+):
+    """Reject out-of-range exponents and sub-scale non-zero digits."""
+    with pytest.raises(EventValidationError):
+        validate_numeric_20_8(raw_value, "quantity", allow_zero=True)
+
+
 @pytest.mark.parametrize(
     "mutator",
     [
@@ -110,8 +154,8 @@ def test_validate_market_data_event_accepts_valid_v1_and_market_order():
         lambda e: e.update({"ticker": "X" * 21}),
         lambda e: e.update({"timestamp": "2026-07-26T12:00:00"}),
         lambda e: e.update({"sequence_number": True}),
-        lambda e: e.pop("bids"),
         lambda e: e.update({"bids": "not-a-list"}),
+        lambda e: e.update({"asks": "not-a-list"}),
         lambda e: e.update({"bids": [{"price": "NaN", "quantity": "1"}]}),
         lambda e: e.update({"bids": [{"price": "1E+30", "quantity": "1"}]}),
         lambda e: e.update({"bids": [{"price": "1000000000000", "quantity": "1"}]}),

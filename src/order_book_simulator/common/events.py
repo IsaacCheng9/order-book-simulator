@@ -109,17 +109,30 @@ def validate_numeric_20_8(
         raise EventValidationError(f"{field} must be finite.")
     if parsed.is_signed():
         raise EventValidationError(f"{field} must not be negative.")
-    exp = parsed.as_tuple().exponent
-    if isinstance(exp, int) and (
-        exp < -MAX_NUMERIC_20_8_SCALE or exp > MAX_NUMERIC_20_8_EXPONENT
-    ):
-        raise EventValidationError(f"{field} exponent out of range for NUMERIC(20, 8).")
+    sign, digits, exp = parsed.as_tuple()
+    if not isinstance(exp, int):
+        raise EventValidationError(f"{field} must be finite.")
     if parsed == Decimal(0):
+        if exp < -MAX_NUMERIC_20_8_SCALE or exp > MAX_NUMERIC_20_8_EXPONENT:
+            raise EventValidationError(
+                f"{field} exponent out of range for NUMERIC(20, 8)."
+            )
         if not allow_zero:
             raise EventValidationError(f"{field} must be positive.")
         return Decimal(0)
     if parsed > MAX_NUMERIC_20_8_VALUE:
         raise EventValidationError(f"{field} exceeds NUMERIC(20, 8) limit.")
+    # Normalise trailing fractional zeros without rounding so canonical values
+    # such as "100.000000000" pass NUMERIC(20, 8) scale validation.
+    if exp < 0:
+        trimmed_len = len(digits)
+        while exp < 0 and trimmed_len > 1 and digits[trimmed_len - 1] == 0:
+            trimmed_len -= 1
+            exp += 1
+        if trimmed_len != len(digits):
+            parsed = Decimal((sign, digits[:trimmed_len], exp))
+    if exp < -MAX_NUMERIC_20_8_SCALE or exp > MAX_NUMERIC_20_8_EXPONENT:
+        raise EventValidationError(f"{field} exponent out of range for NUMERIC(20, 8).")
     return parsed
 
 
@@ -333,10 +346,10 @@ def validate_market_data_event(payload: dict[str, Any]) -> dict[str, Any]:
     ):
         raise EventValidationError("sequence_number must be a non-negative integer.")
 
-    if "bids" not in payload or "asks" not in payload:
-        raise EventValidationError("Market data event must include bids and asks.")
-    _validate_book_levels(payload["bids"], "bids")
-    _validate_book_levels(payload["asks"], "asks")
+    if "bids" in payload:
+        _validate_book_levels(payload["bids"], "bids")
+    if "asks" in payload:
+        _validate_book_levels(payload["asks"], "asks")
     _validate_trades(payload.get("trades"), stock_id)
     _validate_order_updates(payload.get("order_updates"), stock_id)
     return payload

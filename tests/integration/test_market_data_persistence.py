@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import (
 
 from order_book_simulator.market_data import db_consumer as db_consumer_module
 from order_book_simulator.market_data.db_consumer import MarketDataDBConsumer
+from order_book_simulator.market_data.persistence import persist_market_snapshot
 
 SCHEMA_PATH = (
     Path(__file__).parents[2]
@@ -72,15 +73,15 @@ async def postgres_session_factory(
 
 
 @pytest.mark.asyncio
-async def test_persist_batch_stores_jsonb_snapshot_and_trade(
+async def test_persist_batch_stores_trades_without_market_snapshot(
     postgres_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Persist a complete market-data batch against the production schema."""
+    """Persist trades without writing unread market_snapshot rows."""
     stock_id = uuid4()
     trade_id = uuid4()
     buyer_order_id = uuid4()
     seller_order_id = uuid4()
-    snapshot = orjson.loads(
+    event = orjson.loads(
         orjson.dumps(
             {
                 "stock_id": str(stock_id),
@@ -124,18 +125,19 @@ async def test_persist_batch_stores_jsonb_snapshot_and_trade(
         )
 
     consumer = MarketDataDBConsumer()
-    await consumer._persist_batch([snapshot])
+    await consumer._persist_batch([event])
 
     async with postgres_session_factory() as session:
-        snapshot_result = await session.execute(
-            text("""
-                    SELECT bids, asks
+        snapshot_count = (
+            await session.execute(
+                text("""
+                    SELECT COUNT(*)
                     FROM market_snapshot
                     WHERE stock_id = :stock_id
                 """),
-            {"stock_id": stock_id},
-        )
-        snapshot_row = snapshot_result.mappings().one()
+                {"stock_id": stock_id},
+            )
+        ).scalar_one()
         trade_ids = (
             (
                 await session.execute(
@@ -151,9 +153,31 @@ async def test_persist_batch_stores_jsonb_snapshot_and_trade(
             .all()
         )
 
-    assert snapshot_row["bids"] == snapshot["bids"]
-    assert snapshot_row["asks"] == snapshot["asks"]
+    assert snapshot_count == 0
     assert trade_ids == [trade_id]
+
+    # Direct persist_market_snapshot helper remains functional if invoked explicitly.
+    async with postgres_session_factory() as session, session.begin():
+        await persist_market_snapshot(stock_id, event, session)
+
+    async with postgres_session_factory() as session:
+        snapshot_row = (
+            (
+                await session.execute(
+                    text("""
+                    SELECT bids, asks
+                    FROM market_snapshot
+                    WHERE stock_id = :stock_id
+                """),
+                    {"stock_id": stock_id},
+                )
+            )
+            .mappings()
+            .one()
+        )
+
+    assert snapshot_row["bids"] == event["bids"]
+    assert snapshot_row["asks"] == event["asks"]
 
 
 @pytest.mark.asyncio

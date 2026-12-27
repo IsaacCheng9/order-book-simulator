@@ -14,6 +14,96 @@ from order_book_simulator.market_data.analytics import MarketDataAnalytics
 from order_book_simulator.matching.order_book import OrderBook
 from order_book_simulator.multicast.multicast_publisher import MulticastPublisher
 
+# Conservative per-message byte budget well below Kafka's 1 MiB default limit.
+MAX_MARKET_DATA_MESSAGE_BYTES = 512 * 1024
+
+
+def _build_market_data_payloads(
+    *,
+    stock_id: UUID,
+    ticker: str,
+    timestamp: str,
+    sequence_number: int,
+    order_updates: list[dict[str, Any]],
+    trades: list[dict[str, Any]],
+    max_message_bytes: int = MAX_MARKET_DATA_MESSAGE_BYTES,
+) -> list[bytes]:
+    """Pack order updates and trades into bounded market-data Kafka payloads.
+
+    Omits full order book depth and emits all order_updates before any trades
+    so PostgreSQL foreign keys on trade rows remain satisfied even when a large
+    sweep spans multiple Kafka messages or database batches.
+
+    Args:
+        stock_id: The stock UUID.
+        ticker: The stock ticker symbol.
+        timestamp: Deterministic ISO-8601 UTC event timestamp.
+        sequence_number: Current delta sequence number for the stock.
+        order_updates: Canonical order state updates produced by matching.
+        trades: Serialised trade records produced by matching.
+        max_message_bytes: Conservative per-message byte budget.
+
+    Returns:
+        One or more JSON-encoded market-data payloads bounded by
+        max_message_bytes when individual records fit the budget.
+    """
+    header = {
+        "schema_version": EVENT_SCHEMA_VERSION,
+        "stock_id": str(stock_id),
+        "ticker": ticker,
+        "timestamp": timestamp,
+        "sequence_number": sequence_number,
+    }
+    empty_payload = orjson.dumps({**header, "trades": [], "order_updates": []})
+    if not order_updates and not trades:
+        return [empty_payload]
+
+    base_bytes = len(empty_payload)
+    chunks: list[bytes] = []
+    chunk_updates: list[dict[str, Any]] = []
+    chunk_trades: list[dict[str, Any]] = []
+    chunk_bytes = base_bytes
+
+    def _flush_chunk() -> None:
+        nonlocal chunk_updates, chunk_trades, chunk_bytes
+        chunks.append(
+            orjson.dumps(
+                {
+                    **header,
+                    "trades": chunk_trades,
+                    "order_updates": chunk_updates,
+                }
+            )
+        )
+        chunk_updates = []
+        chunk_trades = []
+        chunk_bytes = base_bytes
+
+    for update in order_updates:
+        item_size = len(orjson.dumps(update))
+        sep = 1 if chunk_updates else 0
+        if chunk_updates and chunk_bytes + sep + item_size > max_message_bytes:
+            _flush_chunk()
+            sep = 0
+        chunk_updates.append(update)
+        chunk_bytes += sep + item_size
+
+    for trade in trades:
+        item_size = len(orjson.dumps(trade))
+        sep = 1 if chunk_trades else 0
+        if (
+            chunk_updates or chunk_trades
+        ) and chunk_bytes + sep + item_size > max_message_bytes:
+            _flush_chunk()
+            sep = 0
+        chunk_trades.append(trade)
+        chunk_bytes += sep + item_size
+
+    if chunk_updates or chunk_trades:
+        _flush_chunk()
+
+    return chunks
+
 
 class MatchingEngine:
     """
@@ -93,22 +183,16 @@ class MatchingEngine:
                 trade["stock_id"] = str(trade["stock_id"])
             await order_book_cache.append_trades(stock_id, trades)
 
-        # Get snapshot for Kafka payload (already string-serialised).
-        snapshot = order_book.get_full_snapshot()
-        payload = {
-            "schema_version": EVENT_SCHEMA_VERSION,
-            "stock_id": str(stock_id),
-            "ticker": ticker,
-            "timestamp": resolved_time.isoformat(),
-            "sequence_number": order_book.delta_buffer.current_sequence,
-            **snapshot,
-            "trades": trades,
-            "order_updates": order_updates if order_updates is not None else [],
-        }
-        await self.producer.send_and_wait(
-            "market-data",
-            orjson.dumps(payload),
+        payloads = _build_market_data_payloads(
+            stock_id=stock_id,
+            ticker=ticker,
+            timestamp=resolved_time.isoformat(),
+            sequence_number=order_book.delta_buffer.current_sequence,
+            order_updates=order_updates if order_updates is not None else [],
+            trades=trades,
         )
+        for encoded_payload in payloads:
+            await self.producer.send_and_wait("market-data", encoded_payload)
 
         # Record analytics using the actual order book price levels (not the
         # serialised snapshot) so we have proper PriceLevel objects with
