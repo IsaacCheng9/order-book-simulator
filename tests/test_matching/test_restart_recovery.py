@@ -4794,7 +4794,7 @@ def _build_bound_commit_harness(
     group_id: str = "matching-engine",
     generation: int = 1,
     member_id: str = "member-1",
-    coordinator_id: int = 0,
+    coordinator_id: int | None = 0,
     retry_backoff_ms: int = 1,
 ) -> tuple[OrderConsumer, GroupCoordinator, SubscriptionState, TopicPartition]:
     """Wire an OrderConsumer to a real GroupCoordinator and SubscriptionState.
@@ -4807,7 +4807,7 @@ def _build_bound_commit_harness(
         group_id: Consumer group ID.
         generation: Active positive coordinator generation.
         member_id: Active non-empty coordinator member ID.
-        coordinator_id: Initial coordinator broker node ID.
+        coordinator_id: Initial coordinator broker node ID, or None if unknown.
         retry_backoff_ms: Retry sleep interval in milliseconds.
 
     Returns:
@@ -5233,3 +5233,119 @@ async def test_bound_commit_stale_identity_error_does_not_mutate_newer_coordinat
     reset_spy.assert_not_called()
     assert coordinator.generation == 12
     assert coordinator.member_id == "member-12"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalidation", ["reset_generation", "advance_identity"])
+async def test_bound_commit_returns_false_when_ownership_lost_during_coordinator_lookup(
+    invalidation: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Return False without sending if ownership drops during lookup."""
+    coordinator_holder: dict[str, GroupCoordinator] = {}
+    lookup_calls = 0
+    sent_requests: list[tuple[int, str]] = []
+
+    class LookupInvalidatingClient(_BaseBoundCommitClient):
+        async def coordinator_lookup(self, coord_type: Any, group_id: str) -> int:
+            nonlocal lookup_calls
+            del coord_type, group_id
+            lookup_calls += 1
+            # Invalidate ownership while ensure_coordinator_known() is suspended.
+            coordinator = coordinator_holder["coordinator"]
+            if invalidation == "reset_generation":
+                coordinator.reset_generation()
+            else:
+                coordinator.generation = 14
+                coordinator.member_id = "member-14"
+            return 0
+
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            del node_id, group
+            assert isinstance(request, OffsetCommitRequest)
+            sent_requests.append(
+                (request._consumer_group_generation_id, request._consumer_id)
+            )
+            return OffsetCommitResponse_v2([("orders", [(0, 0)])])
+
+    consumer, coordinator, _, _ = _build_bound_commit_harness(
+        LookupInvalidatingClient(),
+        generation=13,
+        member_id="member-13",
+        coordinator_id=None,
+    )
+    coordinator_holder["coordinator"] = coordinator
+    acquire_spy = AsyncMock(wraps=coordinator._commit_lock.acquire)
+    monkeypatch.setattr(coordinator._commit_lock, "acquire", acquire_spy)
+    target_generation = consumer._rebalance_generation
+
+    committed = await consumer._commit_in_generation(target_generation)
+
+    assert committed is False
+    assert lookup_calls == 1
+    assert coordinator.coordinator_id == 0
+    acquire_spy.assert_not_awaited()
+    assert sent_requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalidation", ["reset_generation", "advance_identity"])
+async def test_bound_commit_returns_false_when_ownership_lost_while_waiting_on_commit_lock(
+    invalidation: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Return False without sending if ownership drops on commit lock."""
+    sent_requests: list[tuple[int, str]] = []
+
+    class RecordingCommitClient(_BaseBoundCommitClient):
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            del node_id, group
+            assert isinstance(request, OffsetCommitRequest)
+            sent_requests.append(
+                (request._consumer_group_generation_id, request._consumer_id)
+            )
+            return OffsetCommitResponse_v2([("orders", [(0, 0)])])
+
+    consumer, coordinator, _, _ = _build_bound_commit_harness(
+        RecordingCommitClient(),
+        generation=15,
+        member_id="member-15",
+        coordinator_id=0,
+    )
+    target_generation = consumer._rebalance_generation
+
+    original_acquire = coordinator._commit_lock.acquire
+    waiting_on_lock = asyncio.Event()
+    acquire_calls = 0
+
+    async def signal_then_acquire() -> bool:
+        nonlocal acquire_calls
+        acquire_calls += 1
+        waiting_on_lock.set()
+        return await original_acquire()
+
+    await coordinator._commit_lock.acquire()
+    lock_held = True
+    monkeypatch.setattr(coordinator._commit_lock, "acquire", signal_then_acquire)
+    try:
+        commit_task = asyncio.create_task(
+            consumer._commit_in_generation(target_generation)
+        )
+        await waiting_on_lock.wait()
+        assert not commit_task.done()
+        if invalidation == "reset_generation":
+            coordinator.reset_generation()
+        else:
+            coordinator.generation = 16
+            coordinator.member_id = "member-16"
+        coordinator._commit_lock.release()
+        lock_held = False
+        committed = await commit_task
+    finally:
+        if lock_held:
+            coordinator._commit_lock.release()
+
+    assert committed is False
+    assert acquire_calls == 1
+    assert sent_requests == []
+    assert coordinator._commit_lock.locked() is False
