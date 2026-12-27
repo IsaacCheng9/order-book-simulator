@@ -283,3 +283,62 @@ async def test_check_health_returns_false_when_stopped_while_waiting_on_lock():
     assert order_producer._last_health_result is None
     assert order_producer._last_health_checked_at is None
     assert mock_kafka.client.fetch_all_metadata.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_use_cache", [False, True])
+async def test_stale_inflight_probe_does_not_repopulate_replacement_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    initial_use_cache: bool,
+):
+    """Ignore an old producer's probe result after stop() and start()."""
+    monkeypatch.setattr(producer_module.time, "monotonic", lambda: 100.0)
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    async def slow_fetch_metadata() -> object:
+        probe_started.set()
+        await release_probe.wait()
+        return object()
+
+    initial_kafka = MagicMock()
+    initial_kafka.start = AsyncMock()
+    initial_kafka.stop = AsyncMock()
+    initial_kafka.client = MagicMock()
+    initial_kafka.client.fetch_all_metadata = AsyncMock(side_effect=slow_fetch_metadata)
+
+    replacement_kafka = MagicMock()
+    replacement_kafka.start = AsyncMock()
+    replacement_kafka.stop = AsyncMock()
+    replacement_kafka.client = MagicMock()
+    replacement_kafka.client.fetch_all_metadata = AsyncMock(
+        side_effect=KafkaConnectionError("replacement broker unreachable")
+    )
+
+    created_iter = iter([initial_kafka, replacement_kafka])
+    monkeypatch.setattr(
+        producer_module,
+        "AIOKafkaProducer",
+        lambda **kwargs: next(created_iter),
+    )
+
+    order_producer = OrderProducer(health_cache_ttl=5.0)
+    await order_producer.start()
+
+    stale_probe = asyncio.create_task(
+        order_producer.check_health(use_cache=initial_use_cache)
+    )
+    await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+
+    await order_producer.stop()
+    await order_producer.start()
+
+    release_probe.set()
+    assert await stale_probe is True
+    assert order_producer._last_health_result is None
+    assert order_producer._last_health_checked_at is None
+
+    # A cached check must probe the unreachable replacement producer rather
+    # than returning the stale True result from the replaced producer.
+    assert await order_producer.check_health(use_cache=True) is False
+    assert replacement_kafka.client.fetch_all_metadata.await_count == 1

@@ -231,14 +231,15 @@ class OrderProducer:
 
     async def _probe_broker_metadata(self) -> bool:
         """Fetch Kafka broker metadata within ``health_check_timeout``."""
-        if not self.producer:
+        probe_producer = self.producer
+        if not probe_producer:
             self._last_health_result = None
             self._last_health_checked_at = None
             return False
 
         try:
             await asyncio.wait_for(
-                self.producer.client.fetch_all_metadata(),
+                probe_producer.client.fetch_all_metadata(),
                 timeout=self.health_check_timeout,
             )
             healthy = True
@@ -246,8 +247,9 @@ class OrderProducer:
             logger.error(f"Kafka health check failed: {exc}")
             healthy = False
 
-        self._last_health_result = healthy
-        self._last_health_checked_at = time.monotonic()
+        if self.producer is probe_producer:
+            self._last_health_result = healthy
+            self._last_health_checked_at = time.monotonic()
         return healthy
 
     async def check_health(self, use_cache: bool = False) -> bool:
