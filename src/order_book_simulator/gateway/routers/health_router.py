@@ -14,12 +14,7 @@ async def _check_producer_health() -> bool:
     producer = app_state.producer
     if producer is None:
         return False
-    try:
-        return bool(await producer.check_health(use_cache=True))
-    except TypeError as exc:
-        if "use_cache" not in str(exc):
-            raise
-        return bool(await producer.check_health())
+    return bool(await producer.check_health(use_cache=True))
 
 
 @health_router.get("")

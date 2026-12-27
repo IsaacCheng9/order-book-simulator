@@ -297,6 +297,109 @@ async def test_record_trade_stream_uses_minid_and_deduplicates_sequence(
 
 
 @pytest.mark.asyncio
+async def test_record_trade_stream_deduplicates_after_crash_before_depth_write(
+    redis_stream_client,
+):
+    """Avoid duplicating market_data_trades when depth stream missed the write."""
+    stock_id = uuid4()
+    analytics = MarketDataAnalytics(redis_stream_client)
+
+    await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        bid_levels=[],
+        ask_levels=[],
+        last_trade_price=Decimal("100.00"),
+        last_trade_quantity=Decimal(10),
+        trades=[{"price": Decimal("100.00"), "quantity": Decimal(10)}],
+        sequence_number=7,
+    )
+
+    # Simulate a crash after the trade-stream xadd and before the depth-stream
+    # xadd by deleting market_data:{stock_id}, then replaying sequence 7.
+    await redis_stream_client.delete(f"market_data:{stock_id}")
+    assert (
+        await redis_stream_client.xrange(f"market_data:{stock_id}", min="-", max="+")
+        == []
+    )
+
+    await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        bid_levels=[],
+        ask_levels=[],
+        last_trade_price=Decimal("100.00"),
+        last_trade_quantity=Decimal(10),
+        trades=[{"price": Decimal("100.00"), "quantity": Decimal(10)}],
+        sequence_number=7,
+    )
+
+    trade_entries = await redis_stream_client.xrange(
+        f"market_data_trades:{stock_id}", min="-", max="+"
+    )
+    depth_entries = await redis_stream_client.xrange(
+        f"market_data:{stock_id}", min="-", max="+"
+    )
+    assert len(trade_entries) == 1
+    assert len(depth_entries) == 1
+    assert depth_entries[0][1]["sequence_number"] == "7"
+
+
+@pytest.mark.asyncio
+async def test_get_vwap_merges_pre_deploy_legacy_and_post_deploy_trades(
+    redis_stream_client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Preserve earlier legacy stream trades after the first post-deploy trade."""
+    stock_id = uuid4()
+    analytics = MarketDataAnalytics(redis_stream_client)
+    now = datetime.now(UTC)
+
+    # Pre-deploy legacy trade recorded only in market_data:{stock_id}.
+    legacy_state = OrderBookState(
+        stock_id=stock_id,
+        ticker="AAPL",
+        bids=[],
+        asks=[],
+        last_trade_price=Decimal("100.00"),
+        last_trade_quantity=Decimal(10),
+        last_update_time=now - timedelta(seconds=20),
+    )
+    await analytics.record_state(legacy_state)
+
+    # Post-deploy trade recorded in both market_data_trades and market_data.
+    await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        bid_levels=[],
+        ask_levels=[],
+        last_trade_price=Decimal("104.00"),
+        last_trade_quantity=Decimal(30),
+        trades=[{"price": Decimal("104.00"), "quantity": Decimal(30)}],
+        sequence_number=2,
+    )
+
+    xrange_calls: list[dict] = []
+    original_xrange = redis_stream_client.xrange
+
+    async def spy_xrange(key, min, max, **kwargs):
+        xrange_calls.append({"key": key, "min": min, "max": max})
+        return await original_xrange(key, min=min, max=max, **kwargs)
+
+    monkeypatch.setattr(redis_stream_client, "xrange", spy_xrange)
+
+    # Combined VWAP: (100 * 10 + 104 * 30) / (10 + 30) = 103.
+    vwap = await analytics.get_vwap(stock_id, window=timedelta(minutes=1))
+    assert vwap == Decimal(103)
+
+    # Confirm the legacy lookup used an exclusive upper bound on the earliest
+    # trade-stream entry ID.
+    trade_entries = await original_xrange(
+        f"market_data_trades:{stock_id}", min="-", max="+"
+    )
+    assert len(xrange_calls) == 2
+    assert xrange_calls[1]["key"] == f"market_data:{stock_id}"
+    assert xrange_calls[1]["max"] == f"({trade_entries[0][0]}"
+
+
+@pytest.mark.asyncio
 async def test_get_market_depth_decodes_bytes_stream_fields(
     redis_stream_client,
     monkeypatch: pytest.MonkeyPatch,

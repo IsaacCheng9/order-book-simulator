@@ -143,11 +143,12 @@ async def validate_order(order_request: OrderRequest, db: AsyncSession) -> Stock
             detail=f"Order notional value must be less than {MAX_ORDER_NOTIONAL}",
         )
 
-    if not _has_valid_price_precision(order_request.price, stock.price_precision):
+    effective_precision = _effective_price_precision(stock.price_precision)
+    if not _has_valid_price_precision(order_request.price, effective_precision):
         raise HTTPException(
             status_code=400,
             detail=(
-                f"Limit order price must use at most {stock.price_precision} "
+                f"Limit order price must use at most {effective_precision} "
                 "decimal places"
             ),
         )

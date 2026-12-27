@@ -144,6 +144,20 @@ async def test_validate_order_rejects_invalid_price_precision(stock_lookup):
 
 
 @pytest.mark.asyncio
+async def test_validate_order_reports_clamped_precision_in_error_detail(stock_lookup):
+    """Report clamped NUMERIC(20, 8) precision when stock precision exceeds 8."""
+    stock_lookup.price_precision = 12
+
+    with pytest.raises(HTTPException) as exc_info:
+        await validate_order(_order(price=Decimal("100.123456789")), db=_db())
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == (
+        "Limit order price must use at most 8 decimal places"
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("quantity", [Decimal(0), Decimal(-1)])
 async def test_validate_order_rejects_non_positive_quantity(
     stock_lookup,

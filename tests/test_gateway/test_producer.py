@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import cast
@@ -160,3 +161,33 @@ async def test_check_health_uses_cache_within_ttl_and_bypasses_when_live(
     current_time = 109.0
     assert await producer.check_health(use_cache=True) is True
     assert mock_kafka.client.fetch_all_metadata.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_check_health_coalesces_concurrent_cached_probes():
+    """Coalesce concurrent cached health checks into a single metadata probe."""
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    async def slow_fetch_metadata() -> object:
+        probe_started.set()
+        await release_probe.wait()
+        return object()
+
+    producer = OrderProducer(health_cache_ttl=5.0)
+    assert producer.health_check_timeout < 2.0
+
+    mock_kafka = MagicMock()
+    mock_kafka.client = MagicMock()
+    mock_kafka.client.fetch_all_metadata = AsyncMock(side_effect=slow_fetch_metadata)
+    producer.producer = cast(AIOKafkaProducer, mock_kafka)
+
+    tasks = [
+        asyncio.create_task(producer.check_health(use_cache=True)) for _ in range(20)
+    ]
+    await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+    release_probe.set()
+    results = await asyncio.gather(*tasks)
+
+    assert results == [True] * 20
+    assert mock_kafka.client.fetch_all_metadata.await_count == 1

@@ -251,15 +251,56 @@ class MarketDataAnalytics:
         # Use '+' as the upper bound so entries in the current millisecond
         # with sequence > 0 (or slight clock skew) are included.
         start_id = f"{start_time}-0"
-        entries = await self.redis.xrange(
+        trade_entries = await self.redis.xrange(
             self._get_trade_stream_key(stock_id), min=start_id, max="+"
         )
-        if not entries:
+        if not trade_entries:
             # Fall back to the combined market-data stream for pre-existing
             # entries or legacy record_state() callers.
             entries = await self.redis.xrange(
                 self._get_stream_key(stock_id), min=start_id, max="+"
             )
+        else:
+            # During a rolling upgrade, include any pre-deploy legacy trades
+            # in market_data:{stock_id} strictly older than the earliest
+            # dedicated trade-stream entry without duplicating entries already
+            # recorded in market_data_trades:{stock_id}.
+            earliest_trade_id_str = self._decode_stream_id(trade_entries[0][0])
+            earliest_trade_id = self._parse_stream_id(earliest_trade_id_str)
+            start_id_tuple = (start_time, 0)
+            earliest_trade_seq: int | None = None
+            for _, fields in trade_entries:
+                has_seq, raw_seq = self._read_stream_field(fields, "sequence_number")
+                if has_seq and raw_seq != "":
+                    seq = int(raw_seq)
+                    if earliest_trade_seq is None or seq < earliest_trade_seq:
+                        earliest_trade_seq = seq
+
+            legacy_entries: list[tuple[Any, dict[Any, Any]]] = []
+            if earliest_trade_id is not None and earliest_trade_id > start_id_tuple:
+                raw_legacy = await self.redis.xrange(
+                    self._get_stream_key(stock_id),
+                    min=start_id,
+                    max=f"({earliest_trade_id_str}",
+                )
+                for entry_id, fields in raw_legacy:
+                    parsed_id = self._parse_stream_id(entry_id)
+                    if parsed_id is not None and (
+                        parsed_id < start_id_tuple or parsed_id >= earliest_trade_id
+                    ):
+                        continue
+                    if earliest_trade_seq is not None:
+                        has_seq, raw_seq = self._read_stream_field(
+                            fields, "sequence_number"
+                        )
+                        if (
+                            has_seq
+                            and raw_seq != ""
+                            and int(raw_seq) >= earliest_trade_seq
+                        ):
+                            continue
+                    legacy_entries.append((entry_id, fields))
+            entries = [*legacy_entries, *trade_entries]
 
         if not entries:
             return None
@@ -289,6 +330,25 @@ class MarketDataAnalytics:
             return None
 
         return total_notional / total_volume
+
+    @staticmethod
+    def _decode_stream_id(entry_id: Any) -> str:
+        """Decode a Redis stream entry ID to a string."""
+        if isinstance(entry_id, (bytes, bytearray)):
+            return entry_id.decode("utf-8")
+        return str(entry_id)
+
+    @classmethod
+    def _parse_stream_id(cls, entry_id: Any) -> tuple[int, int] | None:
+        """Parse a Redis stream ID ('<ms>-<seq>') into an ordered int pair."""
+        raw = cls._decode_stream_id(entry_id)
+        ms_part, sep, seq_part = raw.partition("-")
+        if not sep:
+            return None
+        try:
+            return int(ms_part), int(seq_part)
+        except ValueError:
+            return None
 
     @staticmethod
     def _read_stream_field(fields: dict[Any, Any], name: str) -> tuple[bool, str]:
