@@ -103,11 +103,12 @@ class OrderProducer:
 
     async def stop(self) -> None:
         """Cleans up the Kafka producer."""
+        producer = self.producer
+        self.producer = None
         self._last_health_result = None
         self._last_health_checked_at = None
-        if self.producer:
-            await self.producer.stop()
-            self.producer = None
+        if producer:
+            await producer.stop()
             logger.info("Kafka producer stopped")
 
     async def cancel_order(self, order_id: UUID, stock_id: UUID, ticker: str) -> None:

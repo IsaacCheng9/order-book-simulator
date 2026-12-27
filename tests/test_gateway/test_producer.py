@@ -292,7 +292,6 @@ async def test_stale_inflight_probe_does_not_repopulate_replacement_cache(
     initial_use_cache: bool,
 ):
     """Ignore an old producer's probe result after stop() and start()."""
-    monkeypatch.setattr(producer_module.time, "monotonic", lambda: 100.0)
     probe_started = asyncio.Event()
     release_probe = asyncio.Event()
 
@@ -342,3 +341,50 @@ async def test_stale_inflight_probe_does_not_repopulate_replacement_cache(
     # than returning the stale True result from the replaced producer.
     assert await order_producer.check_health(use_cache=True) is False
     assert replacement_kafka.client.fetch_all_metadata.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_inflight_probe_completing_during_stop_does_not_repopulate_cache(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Detach producer before awaiting stop() so probes cannot repopulate cache."""
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+    stop_started = asyncio.Event()
+    release_stop = asyncio.Event()
+
+    async def slow_fetch_metadata() -> object:
+        probe_started.set()
+        await release_probe.wait()
+        return object()
+
+    async def slow_stop() -> None:
+        stop_started.set()
+        await release_stop.wait()
+
+    kafka = MagicMock()
+    kafka.start = AsyncMock()
+    kafka.stop = AsyncMock(side_effect=slow_stop)
+    kafka.client = MagicMock()
+    kafka.client.fetch_all_metadata = AsyncMock(side_effect=slow_fetch_metadata)
+    monkeypatch.setattr(producer_module, "AIOKafkaProducer", lambda **kwargs: kafka)
+
+    order_producer = OrderProducer(health_cache_ttl=5.0)
+    await order_producer.start()
+
+    probe_task = asyncio.create_task(order_producer.check_health(use_cache=False))
+    await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+
+    stop_task = asyncio.create_task(order_producer.stop())
+    await asyncio.wait_for(stop_started.wait(), timeout=1.0)
+
+    # Probe completes while producer.stop() is still suspended.
+    release_probe.set()
+    assert await probe_task is True
+
+    release_stop.set()
+    await stop_task
+
+    assert order_producer.producer is None
+    assert order_producer._last_health_result is None
+    assert order_producer._last_health_checked_at is None
