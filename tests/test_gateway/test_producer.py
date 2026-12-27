@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -15,6 +15,7 @@ from order_book_simulator.common.models import (
     OrderStatus,
     OrderType,
 )
+from order_book_simulator.gateway import producer as producer_module
 from order_book_simulator.gateway.producer import OrderProducer
 from order_book_simulator.market_data.db_consumer import MarketDataDBConsumer
 from order_book_simulator.matching.matching_engine import MatchingEngine
@@ -91,3 +92,71 @@ def test_kafka_clients_respect_bootstrap_servers_env_var(
     # Explicit constructor arguments take precedence over the environment.
     explicit_producer = OrderProducer(bootstrap_servers="explicit:9092")
     assert explicit_producer.bootstrap_servers == "explicit:9092"
+
+
+@pytest.mark.asyncio
+async def test_check_health_probes_broker_metadata_without_sending_to_orders():
+    """Verify check_health fetches metadata without publishing to orders."""
+    producer = OrderProducer()
+    mock_kafka = MagicMock()
+    mock_kafka.send_and_wait = AsyncMock()
+    mock_kafka.client = MagicMock()
+    mock_kafka.client.fetch_all_metadata = AsyncMock(return_value=object())
+    producer.producer = cast(AIOKafkaProducer, mock_kafka)
+
+    assert await producer.check_health() is True
+    mock_kafka.client.fetch_all_metadata.assert_awaited_once_with()
+    mock_kafka.send_and_wait.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        KafkaConnectionError("broker unreachable"),
+        OSError("network down"),
+        TimeoutError("timed out"),
+    ],
+)
+async def test_check_health_returns_false_on_broker_errors(error: Exception):
+    """Return False when broker metadata probe fails or times out."""
+    producer = OrderProducer()
+    mock_kafka = MagicMock()
+    mock_kafka.client = MagicMock()
+    mock_kafka.client.fetch_all_metadata = AsyncMock(side_effect=error)
+    producer.producer = cast(AIOKafkaProducer, mock_kafka)
+
+    assert await producer.check_health() is False
+
+
+@pytest.mark.asyncio
+async def test_check_health_uses_cache_within_ttl_and_bypasses_when_live(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Avoid redundant metadata probes within TTL while live checks bypass it."""
+    current_time = 100.0
+    monkeypatch.setattr(producer_module.time, "monotonic", lambda: current_time)
+
+    producer = OrderProducer(health_cache_ttl=5.0)
+    mock_kafka = MagicMock()
+    mock_kafka.client = MagicMock()
+    mock_kafka.client.fetch_all_metadata = AsyncMock(return_value=object())
+    producer.producer = cast(AIOKafkaProducer, mock_kafka)
+
+    # First cached check probes Kafka and populates cache.
+    assert await producer.check_health(use_cache=True) is True
+    assert mock_kafka.client.fetch_all_metadata.await_count == 1
+
+    # Second cached check within TTL reuses cached result.
+    current_time = 103.0
+    assert await producer.check_health(use_cache=True) is True
+    assert mock_kafka.client.fetch_all_metadata.await_count == 1
+
+    # Live check bypasses cache even within TTL.
+    assert await producer.check_health(use_cache=False) is True
+    assert mock_kafka.client.fetch_all_metadata.await_count == 2
+
+    # Expired TTL triggers a fresh metadata probe.
+    current_time = 109.0
+    assert await producer.check_health(use_cache=True) is True
+    assert mock_kafka.client.fetch_all_metadata.await_count == 3

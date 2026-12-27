@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import logging
 import os
+import time
 from uuid import UUID
 
 import orjson
@@ -26,6 +27,8 @@ class OrderProducer:
         retry_delay: int = 5,
         max_batch_size: int = 8192,
         linger_ms: int = 0,
+        health_check_timeout: float = 5.0,
+        health_cache_ttl: float = 5.0,
     ):
         """
         Creates a new order producer.
@@ -38,6 +41,8 @@ class OrderProducer:
             retry_delay: Delay between connection attempts in seconds.
             max_batch_size: Maximum size of buffered records in bytes.
             linger_ms: Time to wait for more records before sending a batch.
+            health_check_timeout: Timeout in seconds for Kafka metadata probes.
+            health_cache_ttl: Cache lifetime in seconds for cached health checks.
         """
         self.producer: AIOKafkaProducer | None = None
         self.bootstrap_servers = bootstrap_servers or os.getenv(
@@ -48,6 +53,10 @@ class OrderProducer:
         self.retry_delay = retry_delay
         self.max_batch_size = max_batch_size
         self.linger_ms = linger_ms
+        self.health_check_timeout = health_check_timeout
+        self.health_cache_ttl = health_cache_ttl
+        self._last_health_result: bool | None = None
+        self._last_health_checked_at: float | None = None
 
     async def start(self) -> None:
         """
@@ -68,6 +77,8 @@ class OrderProducer:
         for attempt in range(self.max_retries):
             try:
                 await self.producer.start()
+                self._last_health_result = None
+                self._last_health_checked_at = None
                 logger.info(
                     f"Successfully connected to Kafka at {self.bootstrap_servers}"
                 )
@@ -88,6 +99,8 @@ class OrderProducer:
 
     async def stop(self) -> None:
         """Cleans up the Kafka producer."""
+        self._last_health_result = None
+        self._last_health_checked_at = None
         if self.producer:
             await self.producer.stop()
             self.producer = None
@@ -193,23 +206,45 @@ class OrderProducer:
                 detail="Failed to submit order",
             ) from exc
 
-    async def check_health(self) -> bool:
-        """
-        Checks if the producer is healthy by attempting to send a test message.
+    async def check_health(self, use_cache: bool = False) -> bool:
+        """Check Kafka broker connectivity using a metadata probe.
+
+        Fetches cluster metadata from Kafka brokers without writing records to
+        the ``orders`` topic. When ``use_cache`` is True, returns the previous
+        probe result while it is within ``health_cache_ttl`` seconds old.
+
+        Args:
+            use_cache: Whether to reuse a recent cached probe result within
+                ``health_cache_ttl``.
 
         Returns:
-            bool: True if producer is healthy, False otherwise.
+            True if Kafka broker metadata responds within the timeout, False
+            otherwise.
         """
         if not self.producer:
+            self._last_health_result = None
+            self._last_health_checked_at = None
             return False
 
+        now = time.monotonic()
+        if (
+            use_cache
+            and self._last_health_result is not None
+            and self._last_health_checked_at is not None
+            and (now - self._last_health_checked_at) < self.health_cache_ttl
+        ):
+            return self._last_health_result
+
         try:
-            await self.producer.send_and_wait(
-                self.topic,
-                orjson.dumps({"type": "health_check"}),
-                partition=0,
+            await asyncio.wait_for(
+                self.producer.client.fetch_all_metadata(),
+                timeout=self.health_check_timeout,
             )
-            return True
-        except KafkaError as e:
-            logger.error(f"Kafka health check failed: {e}")
-            return False
+            healthy = True
+        except (KafkaError, OSError, TimeoutError) as exc:
+            logger.error(f"Kafka health check failed: {exc}")
+            healthy = False
+
+        self._last_health_result = healthy
+        self._last_health_checked_at = time.monotonic()
+        return healthy
