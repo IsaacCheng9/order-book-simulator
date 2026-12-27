@@ -13,7 +13,22 @@ import pytest
 from aiokafka import AIOKafkaConsumer, ConsumerRecord, TopicPartition
 from aiokafka.consumer.group_coordinator import GroupCoordinator
 from aiokafka.consumer.subscription_state import SubscriptionState
-from aiokafka.errors import IllegalGenerationError, RequestTimedOutError
+from aiokafka.errors import (
+    BrokerResponseError,
+    GroupAuthorizationFailedError,
+    GroupCoordinatorNotAvailableError,
+    GroupLoadInProgressError,
+    IllegalGenerationError,
+    InvalidCommitOffsetSizeError,
+    KafkaConnectionError,
+    KafkaError,
+    NotCoordinatorForGroupError,
+    OffsetMetadataTooLargeError,
+    RebalanceInProgressError,
+    RequestTimedOutError,
+    TopicAuthorizationFailedError,
+    UnknownError,
+)
 from aiokafka.protocol.commit import OffsetCommitRequest, OffsetCommitResponse_v2
 from aiokafka.protocol.group import HeartbeatRequest, HeartbeatResponse_v0
 
@@ -25,7 +40,10 @@ from order_book_simulator.matching.matching_engine import (
     FencedWriteError,
     MatchingEngine,
 )
-from order_book_simulator.matching.order_consumer import OrderConsumer
+from order_book_simulator.matching.order_consumer import (
+    MAX_COMMIT_ATTEMPTS,
+    OrderConsumer,
+)
 from order_book_simulator.multicast.multicast_publisher import MulticastPublisher
 
 
@@ -4764,3 +4782,350 @@ async def test_lost_ownership_at_entry_blocks_sync_cancel_and_process_without_mu
     multicast.seed_sequence.assert_not_called()
     multicast.send.assert_not_called()
     producer.send_and_wait.assert_not_awaited()
+
+
+def _build_bound_commit_harness(
+    client: Any,
+    *,
+    topic: str = "orders",
+    partition: int = 0,
+    offset: int = 14,
+    group_id: str = "matching-engine",
+    generation: int = 1,
+    member_id: str = "member-1",
+    coordinator_id: int = 0,
+    retry_backoff_ms: int = 1,
+) -> tuple[OrderConsumer, GroupCoordinator, SubscriptionState, TopicPartition]:
+    """Wire an OrderConsumer to a real GroupCoordinator and SubscriptionState.
+
+    Args:
+        client: Fake Kafka client handling coordinator_lookup, ready, and send.
+        topic: Subscribed Kafka topic name.
+        partition: Assigned Kafka partition index.
+        offset: Consumed offset position to commit.
+        group_id: Consumer group ID.
+        generation: Active positive coordinator generation.
+        member_id: Active non-empty coordinator member ID.
+        coordinator_id: Initial coordinator broker node ID.
+        retry_backoff_ms: Retry sleep interval in milliseconds.
+
+    Returns:
+        Tuple of (consumer, coordinator, subscription, topic_partition).
+    """
+    loop = asyncio.get_running_loop()
+    tp = TopicPartition(topic, partition)
+    subscription = SubscriptionState()
+    subscription.subscribe(topics={topic})
+    subscription.assign_from_subscribed({tp})
+    subscription.seek(tp, offset)
+
+    coordinator = object.__new__(GroupCoordinator)
+    coordinator._client = client
+    coordinator._subscription = subscription
+    coordinator.group_id = group_id
+    coordinator.generation = generation
+    coordinator.member_id = member_id
+    coordinator.coordinator_id = coordinator_id
+    coordinator._rejoin_needed_fut = loop.create_future()
+    coordinator._coordinator_dead_fut = loop.create_future()
+    coordinator._closing = loop.create_future()
+    coordinator._coordinator_lookup_lock = asyncio.Lock()
+    coordinator._commit_lock = asyncio.Lock()
+    coordinator._retry_backoff_ms = retry_backoff_ms
+
+    raw_consumer = object.__new__(AIOKafkaConsumer)
+    raw_consumer._group_id = group_id
+    raw_consumer._subscription = subscription
+    raw_consumer._coordinator = coordinator
+
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    consumer = OrderConsumer(matching_engine=engine, group_id=group_id)
+    consumer.consumer = raw_consumer
+    consumer._assignment_ready = True
+    return consumer, coordinator, subscription, tp
+
+
+class _BaseBoundCommitClient:
+    """Minimal fake Kafka client for bound offset-commit tests."""
+
+    async def coordinator_lookup(self, coord_type: Any, group_id: str) -> int:
+        del coord_type, group_id
+        return 0
+
+    async def ready(self, node_id: int, group: Any = None) -> bool:
+        del node_id, group
+        return True
+
+    async def force_metadata_update(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_bound_commit_rebalance_in_progress_requests_rejoin_and_returns_false(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Request coordinator rejoin and return False on RebalanceInProgress."""
+    sent_requests: list[tuple[int, str]] = []
+
+    class RebalanceCommitClient(_BaseBoundCommitClient):
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            del node_id, group
+            assert isinstance(request, OffsetCommitRequest)
+            sent_requests.append(
+                (request._consumer_group_generation_id, request._consumer_id)
+            )
+            return OffsetCommitResponse_v2(
+                [("orders", [(0, RebalanceInProgressError.errno)])]
+            )
+
+    consumer, coordinator, subscription, _ = _build_bound_commit_harness(
+        RebalanceCommitClient(),
+        generation=4,
+        member_id="member-4",
+    )
+    rejoin_spy = MagicMock(wraps=coordinator.request_rejoin)
+    monkeypatch.setattr(coordinator, "request_rejoin", rejoin_spy)
+    target_generation = consumer._rebalance_generation
+
+    committed = await consumer._commit_in_generation(target_generation)
+
+    assert committed is False
+    assert sent_requests == [(4, "member-4")]
+    rejoin_spy.assert_called_once_with()
+    assert coordinator._rejoin_needed_fut.done() is True
+    assert coordinator.need_rejoin(subscription.subscription) is True
+    # RebalanceInProgress requests a rejoin without clearing generation.
+    assert coordinator.generation == 4
+    assert coordinator.member_id == "member-4"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_cls",
+    [
+        NotCoordinatorForGroupError,
+        GroupCoordinatorNotAvailableError,
+        RequestTimedOutError,
+    ],
+)
+async def test_bound_commit_coordinator_dead_errors_mark_dead_and_retry_until_recovery(
+    error_cls: type[BrokerResponseError],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Mark coordinator dead, rediscover it, and succeed on retry."""
+    sent_requests: list[tuple[int, int, str]] = []
+    lookup_calls = 0
+
+    class RecoveringCoordinatorClient(_BaseBoundCommitClient):
+        async def coordinator_lookup(self, coord_type: Any, group_id: str) -> int:
+            nonlocal lookup_calls
+            del coord_type, group_id
+            lookup_calls += 1
+            return 1
+
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            del group
+            assert isinstance(request, OffsetCommitRequest)
+            sent_requests.append(
+                (
+                    node_id,
+                    request._consumer_group_generation_id,
+                    request._consumer_id,
+                )
+            )
+            if len(sent_requests) == 1:
+                return OffsetCommitResponse_v2([("orders", [(0, error_cls.errno)])])
+            return OffsetCommitResponse_v2([("orders", [(0, 0)])])
+
+    consumer, coordinator, _, _ = _build_bound_commit_harness(
+        RecoveringCoordinatorClient(),
+        generation=5,
+        member_id="member-5",
+        coordinator_id=0,
+    )
+    dead_spy = MagicMock(wraps=coordinator.coordinator_dead)
+    monkeypatch.setattr(coordinator, "coordinator_dead", dead_spy)
+    target_generation = consumer._rebalance_generation
+
+    committed = await consumer._commit_in_generation(target_generation)
+
+    assert committed is True
+    dead_spy.assert_called_once_with()
+    assert lookup_calls == 1
+    assert coordinator.coordinator_id == 1
+    assert sent_requests == [
+        (0, 5, "member-5"),
+        (1, 5, "member-5"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_bound_commit_group_load_in_progress_retries_without_marking_dead(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Retry GroupLoadInProgressError without marking the coordinator dead."""
+    sent_requests: list[tuple[int, int, str]] = []
+    lookup_calls = 0
+
+    class GroupLoadClient(_BaseBoundCommitClient):
+        async def coordinator_lookup(self, coord_type: Any, group_id: str) -> int:
+            nonlocal lookup_calls
+            del coord_type, group_id
+            lookup_calls += 1
+            return 0
+
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            del group
+            assert isinstance(request, OffsetCommitRequest)
+            sent_requests.append(
+                (
+                    node_id,
+                    request._consumer_group_generation_id,
+                    request._consumer_id,
+                )
+            )
+            if len(sent_requests) == 1:
+                return OffsetCommitResponse_v2(
+                    [("orders", [(0, GroupLoadInProgressError.errno)])]
+                )
+            return OffsetCommitResponse_v2([("orders", [(0, 0)])])
+
+    consumer, coordinator, _, _ = _build_bound_commit_harness(
+        GroupLoadClient(),
+        generation=6,
+        member_id="member-6",
+    )
+    dead_spy = MagicMock(wraps=coordinator.coordinator_dead)
+    monkeypatch.setattr(coordinator, "coordinator_dead", dead_spy)
+    target_generation = consumer._rebalance_generation
+
+    committed = await consumer._commit_in_generation(target_generation)
+
+    assert committed is True
+    dead_spy.assert_not_called()
+    assert lookup_calls == 0
+    assert sent_requests == [
+        (0, 6, "member-6"),
+        (0, 6, "member-6"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_cls", "expected_args"),
+    [
+        (TopicAuthorizationFailedError, ({"orders"},)),
+        (GroupAuthorizationFailedError, ("matching-engine",)),
+        (OffsetMetadataTooLargeError, ()),
+        (InvalidCommitOffsetSizeError, ()),
+        (UnknownError, ()),
+    ],
+)
+async def test_bound_commit_non_retriable_broker_errors_propagate_without_retry(
+    error_cls: type[BrokerResponseError],
+    expected_args: tuple[Any, ...],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Propagate fatal per-partition commit errors immediately on attempt 1."""
+    attempts = 0
+
+    class FatalBrokerErrorClient(_BaseBoundCommitClient):
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            nonlocal attempts
+            del node_id, group
+            assert isinstance(request, OffsetCommitRequest)
+            attempts += 1
+            return OffsetCommitResponse_v2([("orders", [(0, error_cls.errno)])])
+
+    consumer, coordinator, _, _ = _build_bound_commit_harness(
+        FatalBrokerErrorClient(),
+        generation=7,
+        member_id="member-7",
+    )
+    dead_spy = MagicMock(wraps=coordinator.coordinator_dead)
+    monkeypatch.setattr(coordinator, "coordinator_dead", dead_spy)
+    target_generation = consumer._rebalance_generation
+
+    with pytest.raises(error_cls) as exc_info:
+        await consumer._commit_in_generation(target_generation)
+
+    assert exc_info.value.args == expected_args
+    assert attempts == 1
+    dead_spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "error_cls"),
+    [
+        ("transport_timeout", RequestTimedOutError),
+        ("transport_connection", KafkaConnectionError),
+        ("broker_not_coordinator", NotCoordinatorForGroupError),
+        ("broker_coordinator_unavailable", GroupCoordinatorNotAvailableError),
+    ],
+)
+async def test_bound_commit_exhausts_max_attempts_on_persistent_retriable_error(
+    mode: str,
+    error_cls: type[KafkaError],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Raise the last retriable error after exactly MAX_COMMIT_ATTEMPTS."""
+    attempts = 0
+
+    class PersistentRetriableErrorClient(_BaseBoundCommitClient):
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            nonlocal attempts
+            del node_id, group
+            assert isinstance(request, OffsetCommitRequest)
+            attempts += 1
+            if mode.startswith("transport_"):
+                raise error_cls(f"{mode}-attempt-{attempts}")
+            assert issubclass(error_cls, BrokerResponseError)
+            return OffsetCommitResponse_v2([("orders", [(0, error_cls.errno)])])
+
+    consumer, coordinator, _, _ = _build_bound_commit_harness(
+        PersistentRetriableErrorClient(),
+        generation=8,
+        member_id="member-8",
+    )
+    dead_spy = MagicMock(wraps=coordinator.coordinator_dead)
+    monkeypatch.setattr(coordinator, "coordinator_dead", dead_spy)
+    target_generation = consumer._rebalance_generation
+
+    with pytest.raises(error_cls) as exc_info:
+        await consumer._commit_in_generation(target_generation)
+
+    assert attempts == MAX_COMMIT_ATTEMPTS
+    assert dead_spy.call_count == MAX_COMMIT_ATTEMPTS
+    if mode.startswith("transport_"):
+        assert exc_info.value.args == (f"{mode}-attempt-{MAX_COMMIT_ATTEMPTS}",)
+
+
+@pytest.mark.asyncio
+async def test_bound_commit_returns_false_when_ownership_lost_before_kafka_error():
+    """Return False without retrying if ownership drops before KafkaError."""
+    attempts = 0
+    coordinator_holder: dict[str, GroupCoordinator] = {}
+
+    class OwnershipLossBeforeErrorClient(_BaseBoundCommitClient):
+        async def send(self, node_id: int, request: Any, *, group: Any = None) -> Any:
+            nonlocal attempts
+            del node_id, group
+            assert isinstance(request, OffsetCommitRequest)
+            attempts += 1
+            # Invalidate coordinator identity while the commit is in flight.
+            coordinator_holder["coordinator"].reset_generation()
+            raise RequestTimedOutError("in-flight timeout after generation loss")
+
+    consumer, coordinator, _, _ = _build_bound_commit_harness(
+        OwnershipLossBeforeErrorClient(),
+        generation=9,
+        member_id="member-9",
+    )
+    coordinator_holder["coordinator"] = coordinator
+    target_generation = consumer._rebalance_generation
+
+    committed = await consumer._commit_in_generation(target_generation)
+
+    assert committed is False
+    assert attempts == 1
