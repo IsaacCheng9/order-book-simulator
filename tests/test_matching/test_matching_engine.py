@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 import orjson
 import pytest
+from aiokafka.partitioner import DefaultPartitioner
 
 from order_book_simulator.common.events import validate_market_data_event
 from order_book_simulator.common.models import OrderSide, OrderType
@@ -213,6 +214,7 @@ async def test_large_sweep_chunks_market_data_under_512_kib_in_fk_order(
     for call in calls:
         topic, raw_bytes = call.args
         assert topic == "market-data"
+        assert call.kwargs == {"key": stock_id.bytes}
         assert len(raw_bytes) < MAX_MARKET_DATA_MESSAGE_BYTES
         assert len(raw_bytes) < 1_048_576
 
@@ -299,3 +301,54 @@ def test_build_market_data_payloads_splits_strictly_below_budget():
     )
     assert len(trade_chunks) == 2
     assert all(len(chunk) < exact_trades_bytes for chunk in trade_chunks)
+
+
+@pytest.mark.asyncio
+async def test_large_sweep_market_data_chunks_keyed_to_single_partition(
+    matching_engine: MatchingEngine, mock_kafka_producer: AsyncMock
+):
+    """Route every chunk of a 1,650-fill sweep to one partition via stock_id."""
+    stock_id = uuid4()
+    fill_count = 1_650
+    book = OrderBook(stock_id, "TICKER")
+    matching_engine.order_books[stock_id] = book
+
+    base_time = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    for index in range(fill_count):
+        book.add_order(
+            {
+                "id": str(uuid4()),
+                "price": Decimal("100.00") + Decimal(index) * Decimal("0.01"),
+                "quantity": Decimal(1),
+                "side": OrderSide.SELL,
+                "order_type": OrderType.LIMIT,
+                "created_at": base_time,
+            }
+        )
+
+    await matching_engine.process_order(
+        {
+            "id": str(uuid4()),
+            "stock_id": str(stock_id),
+            "ticker": "TICKER",
+            "price": None,
+            "quantity": Decimal(fill_count),
+            "side": OrderSide.BUY,
+            "order_type": OrderType.MARKET,
+            "gateway_received_at": base_time.isoformat(),
+        }
+    )
+
+    calls = mock_kafka_producer.send_and_wait.call_args_list
+    assert len(calls) >= 2
+
+    all_partitions = list(range(8))
+    routed_partitions = set()
+    for call in calls:
+        assert call.args[0] == "market-data"
+        key = call.kwargs.get("key")
+        assert key == stock_id.bytes
+        partition = DefaultPartitioner.__call__(key, all_partitions, all_partitions)
+        routed_partitions.add(partition)
+
+    assert len(routed_partitions) == 1

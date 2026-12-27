@@ -10,6 +10,7 @@ from redis.asyncio import Redis
 
 from order_book_simulator.common.cache import (
     _GET_DELTAS_TAIL_LUA,
+    _REPLACE_ORDER_BOOK_AND_DELTAS_LUA,
     _STORE_ORDER_BOOK_AND_DELTAS_LUA,
     OrderBookCache,
     order_book_cache,
@@ -920,6 +921,332 @@ assert(state4.lists['trades'] == nil)
             "luajit",
             "-",
             _GET_DELTAS_TAIL_LUA,
+            _STORE_ORDER_BOOK_AND_DELTAS_LUA,
+        ],
+        input=harness,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"luajit failed: {proc.stderr or proc.stdout}"
+
+
+@pytest.mark.asyncio
+async def test_fenced_replace_and_store_reject_stale_tokens_on_mock_redis():
+    """Reject stale fencing tokens and apply current or newer tokens cleanly."""
+    stock_id = uuid4()
+    fence_key = order_book_cache.get_fence_key(stock_id)
+
+    t1 = await order_book_cache.acquire_fence_token(fence_key)
+    t2 = await order_book_cache.acquire_fence_token(fence_key)
+    assert (t1, t2) == (1, 2)
+
+    owner2_snapshot = {
+        "bids": [{"price": "205.00", "quantity": "40", "order_count": 2}],
+        "asks": [],
+    }
+    applied = await order_book_cache.replace_order_book_and_deltas(
+        stock_id,
+        owner2_snapshot,
+        [_make_delta(5)],
+        current_sequence=5,
+        trades=[{"id": str(uuid4()), "price": "205.00", "quantity": "1"}],
+        fence_key=fence_key,
+        fence_token=t2,
+    )
+    assert applied is True
+
+    stale_snapshot = {
+        "bids": [{"price": "200.00", "quantity": "15", "order_count": 1}],
+        "asks": [],
+    }
+    stale_replace = await order_book_cache.replace_order_book_and_deltas(
+        stock_id,
+        stale_snapshot,
+        [_make_delta(1)],
+        current_sequence=1,
+        trades=[],
+        fence_key=fence_key,
+        fence_token=t1,
+    )
+    assert stale_replace is False
+
+    stale_store = await order_book_cache.store_order_book_and_deltas(
+        stock_id,
+        stale_snapshot,
+        [_make_delta(6)],
+        fence_key=fence_key,
+        fence_token=t1,
+    )
+    assert stale_store is False
+
+    # Snapshot-only store (no new deltas) must also reject stale fencing tokens.
+    stale_snapshot_only = await order_book_cache.store_order_book_and_deltas(
+        stock_id,
+        stale_snapshot,
+        [],
+        fence_key=fence_key,
+        fence_token=t1,
+    )
+    assert stale_snapshot_only is False
+
+    stored_book, stored_seq = await order_book_cache.get_order_book_with_sequence(
+        stock_id
+    )
+    assert stored_book == owner2_snapshot
+    assert stored_seq == 5
+
+    # Higher token advances stored fence and applies cleanly.
+    newer_snapshot = {
+        "bids": [{"price": "206.00", "quantity": "20", "order_count": 1}],
+        "asks": [],
+    }
+    applied_store = await order_book_cache.store_order_book_and_deltas(
+        stock_id,
+        newer_snapshot,
+        [_make_delta(6)],
+        fence_key=fence_key,
+        fence_token=t2 + 1,
+    )
+    assert applied_store is True
+    stored_book, stored_seq = await order_book_cache.get_order_book_with_sequence(
+        stock_id
+    )
+    assert stored_book == newer_snapshot
+    assert stored_seq == 6
+    assert int(await order_book_cache.redis.get(fence_key) or 0) == 3
+
+    with pytest.raises(ValueError, match="fence_token is required"):
+        await order_book_cache.replace_order_book_and_deltas(
+            stock_id, stale_snapshot, [], 1, fence_key=fence_key
+        )
+    with pytest.raises(ValueError, match="fence_token must be positive"):
+        await order_book_cache.replace_order_book_and_deltas(
+            stock_id, stale_snapshot, [], 1, fence_key=fence_key, fence_token=0
+        )
+    with pytest.raises(ValueError, match="fence_token must be positive"):
+        await order_book_cache.replace_order_book_and_deltas(
+            stock_id, stale_snapshot, [], 1, fence_key=fence_key, fence_token=True
+        )
+    with pytest.raises(ValueError, match="fence_token must be positive"):
+        await order_book_cache.replace_order_book_and_deltas(
+            stock_id, stale_snapshot, [], 1, fence_key=fence_key, fence_token=False
+        )
+
+
+@pytest.mark.asyncio
+async def test_fenced_replace_and_store_dispatch_lua_on_real_redis_subclass():
+    """Dispatch fenced replace and store through Redis Lua eval with 5 keys."""
+
+    class _FakeRealRedis(Redis):
+        def __init__(self) -> None:
+            self.eval_calls: list[tuple[Any, ...]] = []
+            self.incr_calls: list[str] = []
+            self.return_values: list[int] = [0, 1, -1, 3]
+
+        async def incr(self, name: Any, amount: int = 1) -> Any:
+            del amount
+            self.incr_calls.append(str(name))
+            return len(self.incr_calls)
+
+        async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+            self.eval_calls.append((script, numkeys, keys_and_args))
+            return self.return_values.pop(0)
+
+    fake_redis = _FakeRealRedis()
+    cache = OrderBookCache()
+    cache.redis = fake_redis
+    stock_id = uuid4()
+    fence_key = cache.get_fence_key(stock_id)
+
+    token = await cache.acquire_fence_token(fence_key)
+    assert token == 1
+    assert fake_redis.incr_calls == [fence_key]
+
+    assert (
+        await cache.replace_order_book_and_deltas(
+            stock_id,
+            {"bids": [], "asks": []},
+            [_make_delta(1)],
+            1,
+            trades=[],
+            fence_key=fence_key,
+            fence_token=1,
+        )
+        is False
+    )
+    assert (
+        await cache.replace_order_book_and_deltas(
+            stock_id,
+            {"bids": [], "asks": []},
+            [_make_delta(1)],
+            1,
+            trades=[],
+            fence_key=fence_key,
+            fence_token=2,
+        )
+        is True
+    )
+    assert (
+        await cache.store_order_book_and_deltas(
+            stock_id,
+            {"bids": [], "asks": []},
+            [_make_delta(2)],
+            fence_key=fence_key,
+            fence_token=1,
+        )
+        is False
+    )
+    assert (
+        await cache.store_order_book_and_deltas(
+            stock_id,
+            {"bids": [], "asks": []},
+            [_make_delta(3)],
+            fence_key=fence_key,
+            fence_token=2,
+        )
+        is True
+    )
+
+    assert len(fake_redis.eval_calls) == 4
+    assert fake_redis.eval_calls[0][0] == _REPLACE_ORDER_BOOK_AND_DELTAS_LUA
+    assert fake_redis.eval_calls[0][1] == 5
+    assert fake_redis.eval_calls[0][2][4] == fence_key
+    assert fake_redis.eval_calls[2][0] == _STORE_ORDER_BOOK_AND_DELTAS_LUA
+    assert fake_redis.eval_calls[2][1] == 5
+    assert fake_redis.eval_calls[2][2][4] == fence_key
+    assert fake_redis.eval_calls[2][2][-1] == 1
+
+
+@pytest.mark.skipif(shutil.which("luajit") is None, reason="luajit not installed")
+def test_lua_fencing_scripts_reject_stale_and_apply_valid_tokens_with_luajit():
+    """Verify replace and store Lua scripts atomically enforce fencing tokens."""
+    harness = r"""
+local replace_fn = assert(loadstring(arg[1]))
+local store_fn = assert(loadstring(arg[2]))
+
+local function make_redis(state)
+    local calls = {}
+    local r = {}
+    function r.call(cmd, ...)
+        local a = {...}
+        calls[#calls + 1] = {cmd, unpack(a)}
+        if cmd == 'GET' then
+            return state.kv[a[1]]
+        elseif cmd == 'SET' then
+            state.kv[a[1]] = a[2]
+            return 'OK'
+        elseif cmd == 'DEL' then
+            state.kv[a[1]] = nil
+            state.lists[a[1]] = nil
+            return 1
+        elseif cmd == 'RPUSH' then
+            local key = a[1]
+            state.lists[key] = state.lists[key] or {}
+            local lst = state.lists[key]
+            for i = 2, #a do lst[#lst + 1] = a[i] end
+            return #lst
+        elseif cmd == 'LTRIM' then
+            local key = a[1]
+            local lst = state.lists[key] or {}
+            local s, e = a[2], a[3]
+            if s < 0 then s = math.max(1, #lst + s + 1) else s = s + 1 end
+            if e < 0 then e = #lst + e + 1 else e = e + 1 end
+            local out = {}
+            for i = s, math.min(e, #lst) do out[#out + 1] = lst[i] end
+            state.lists[key] = out
+            return 'OK'
+        end
+        error('unexpected cmd: ' .. tostring(cmd))
+    end
+    return r, calls
+end
+
+local function has_write(calls)
+    for _, c in ipairs(calls) do
+        if c[1] == 'SET' or c[1] == 'DEL' or c[1] == 'RPUSH' or c[1] == 'LTRIM' then
+            return true
+        end
+    end
+    return false
+end
+
+-- 1. Replace Lua rejects stale fence_token (1 < 2) without mutating any key.
+local state = {
+    kv = {['book'] = '{"owner":2}', ['seq'] = '5', ['fence'] = '2'},
+    lists = {
+        ['deltas'] = {'{"sequence_number":5}'},
+        ['trades'] = {'{"id":"t5"}'},
+    },
+}
+redis, calls = make_redis(state)
+KEYS = {'book', 'deltas', 'seq', 'trades', 'fence'}
+ARGV = {'{"owner":1}', '1', '1', '1', '1', '1', '{"sequence_number":1}', '{"id":"t1"}'}
+local res_stale_replace = replace_fn()
+assert(res_stale_replace == 0, 'stale replace must return 0')
+assert(not has_write(calls), 'stale replace must not issue any write')
+assert(state.kv['book'] == '{"owner":2}')
+assert(state.kv['seq'] == '5')
+assert(#state.lists['deltas'] == 1 and state.lists['deltas'][1] == '{"sequence_number":5}')
+assert(#state.lists['trades'] == 1 and state.lists['trades'][1] == '{"id":"t5"}')
+
+-- 2. Replace Lua applies when fence_token == current_fence (2 == 2).
+redis, calls = make_redis(state)
+KEYS = {'book', 'deltas', 'seq', 'trades', 'fence'}
+ARGV = {'{"owner":2,"v":2}', '6', '1', '1', '1', '2', '{"sequence_number":6}', '{"id":"t6"}'}
+local res_eq_replace = replace_fn()
+assert(res_eq_replace == 1, 'matching token replace must return 1')
+assert(state.kv['book'] == '{"owner":2,"v":2}')
+assert(state.kv['seq'] == '6')
+assert(#state.lists['deltas'] == 1 and state.lists['deltas'][1] == '{"sequence_number":6}')
+assert(#state.lists['trades'] == 1 and state.lists['trades'][1] == '{"id":"t6"}')
+
+-- 3. Replace Lua applies and advances fence when fence_token > current_fence (3 > 2).
+redis, calls = make_redis(state)
+KEYS = {'book', 'deltas', 'seq', 'trades', 'fence'}
+ARGV = {'{"owner":3}', '7', '1', '0', '0', '3', '{"sequence_number":7}'}
+local res_gt_replace = replace_fn()
+assert(res_gt_replace == 1, 'higher token replace must return 1')
+assert(state.kv['fence'] == '3', 'higher token must advance stored fence')
+assert(state.kv['book'] == '{"owner":3}')
+assert(state.kv['seq'] == '7')
+-- replace_trades=0 preserves existing trades list.
+assert(#state.lists['trades'] == 1 and state.lists['trades'][1] == '{"id":"t6"}')
+
+-- 4. Store Lua rejects stale fence_token (2 < 3) and returns -1 with zero writes.
+redis, calls = make_redis(state)
+KEYS = {'book', 'deltas', 'seq', 'trades', 'fence'}
+ARGV = {'{"owner":2}', '2000', '1000', '1', '1', '8', '{"sequence_number":8}', '8', '{"id":"t8"}', '2'}
+local res_stale_store = store_fn()
+assert(res_stale_store == -1, 'stale store must return -1')
+assert(not has_write(calls), 'stale store must not issue any write')
+assert(state.kv['book'] == '{"owner":3}')
+assert(state.kv['seq'] == '7')
+
+-- 5. Store Lua applies when fence_token >= current_fence (3 == 3 and 4 > 3).
+redis, calls = make_redis(state)
+KEYS = {'book', 'deltas', 'seq', 'trades', 'fence'}
+ARGV = {'{"owner":3,"v":2}', '2000', '1000', '1', '1', '8', '{"sequence_number":8}', '8', '{"id":"t8"}', '3'}
+local res_ok_store = store_fn()
+assert(res_ok_store == 8, 'matching token store must return latest_seq')
+assert(state.kv['book'] == '{"owner":3,"v":2}')
+assert(state.kv['seq'] == '8')
+assert(#state.lists['deltas'] == 2)
+assert(#state.lists['trades'] == 2)
+
+redis, calls = make_redis(state)
+KEYS = {'book', 'deltas', 'seq', 'trades', 'fence'}
+ARGV = {'{"owner":4}', '2000', '1000', '1', '0', '9', '{"sequence_number":9}', '4'}
+local res_hi_store = store_fn()
+assert(res_hi_store == 9, 'higher token store must return latest_seq')
+assert(state.kv['fence'] == '4')
+assert(state.kv['seq'] == '9')
+"""
+    proc = subprocess.run(
+        [
+            "luajit",
+            "-",
+            _REPLACE_ORDER_BOOK_AND_DELTAS_LUA,
             _STORE_ORDER_BOOK_AND_DELTAS_LUA,
         ],
         input=harness,

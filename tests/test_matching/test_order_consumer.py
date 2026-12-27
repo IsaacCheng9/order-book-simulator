@@ -1,11 +1,12 @@
 from datetime import UTC, datetime
 from typing import Any, ClassVar, cast
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import orjson
 import pytest
 from aiokafka import ConsumerRecord
+from aiokafka.partitioner import DefaultPartitioner
 
 from order_book_simulator.common.events import validate_market_data_event
 from order_book_simulator.matching import order_consumer as order_consumer_module
@@ -395,7 +396,11 @@ async def test_live_rejection_emits_rejected_market_data_event_before_commit(
         "STOP orders are not supported."
     )
 
-    async def spy_send_and_wait(topic: str, payload: bytes) -> None:
+    async def spy_send_and_wait(
+        topic: str, payload: bytes, *, key: bytes | None = None
+    ) -> None:
+        del payload
+        assert key == UUID(stock_id).bytes
         call_order.append(f"publish:{topic}")
 
     engine.producer = AsyncMock()
@@ -435,6 +440,12 @@ async def test_live_rejection_emits_rejected_market_data_event_before_commit(
     assert engine.producer.send_and_wait.await_args is not None
     sent_topic, sent_bytes = engine.producer.send_and_wait.await_args.args
     assert sent_topic == "market-data"
+    sent_key = engine.producer.send_and_wait.await_args.kwargs.get("key")
+    assert sent_key == UUID(stock_id).bytes
+    partitions = list(range(8))
+    assert DefaultPartitioner.__call__(
+        sent_key, partitions, partitions
+    ) == DefaultPartitioner.__call__(UUID(stock_id).bytes, partitions, partitions)
     event = validate_market_data_event(orjson.loads(sent_bytes))
     assert event["stock_id"] == stock_id
     assert event["ticker"] == "AAPL"
