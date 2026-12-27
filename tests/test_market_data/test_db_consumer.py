@@ -1647,6 +1647,7 @@ async def test_persist_rejected_orders_monotonically_in_sqlite():
             reason: str,
             updated_at: str = t2,
             total_fee: str = "0",
+            filled_quantity: str = "0",
         ) -> dict[str, Any]:
             return {
                 "id": str(oid),
@@ -1657,7 +1658,7 @@ async def test_persist_rejected_orders_monotonically_in_sqlite():
                 "status": "REJECTED",
                 "price": "999.99",
                 "quantity": "99",
-                "filled_quantity": "0",
+                "filled_quantity": filled_quantity,
                 "total_fee": total_fee,
                 "time_in_force": "IOC",
                 "client_order_id": "rejected-cid",
@@ -1676,7 +1677,11 @@ async def test_persist_rejected_orders_monotonically_in_sqlite():
                     _accepted_update(partial_id, "PARTIALLY_FILLED", "4", t0),
                     _accepted_update(cancelled_id, "CANCELLED", "2", t0),
                     _rejected_update(
-                        upgraded_id, "out-of-order duplicate", t2, total_fee="5.00"
+                        upgraded_id,
+                        "out-of-order duplicate",
+                        t2,
+                        total_fee="5.00",
+                        filled_quantity="15",
                     ),
                     _rejected_update(
                         rejected_only_id, "STOP orders are not supported.", t0
@@ -1685,23 +1690,40 @@ async def test_persist_rejected_orders_monotonically_in_sqlite():
                 session,
             )
 
-        # Batch 2: duplicate-ID REJECTED (including a spoofed positive total_fee)
-        # arrives for PENDING/FILLED/PARTIAL/CANCELLED, while the accepted PENDING
-        # arrives for upgraded_id with earlier updated_at.
+        # Batch 2: duplicate-ID REJECTED (including spoofed positive total_fee
+        # and filled_quantity) arrives for PENDING/FILLED/PARTIAL/CANCELLED,
+        # while the accepted PENDING arrives for upgraded_id with earlier
+        # updated_at.
         async with session_factory() as session, session.begin():
             await persist_orders(
                 [
                     _rejected_update(
-                        pending_id, "duplicate bad msg", t2, total_fee="5.00"
+                        pending_id,
+                        "duplicate bad msg",
+                        t2,
+                        total_fee="5.00",
+                        filled_quantity="15",
                     ),
                     _rejected_update(
-                        filled_id, "duplicate bad msg", t2, total_fee="5.00"
+                        filled_id,
+                        "duplicate bad msg",
+                        t2,
+                        total_fee="5.00",
+                        filled_quantity="15",
                     ),
                     _rejected_update(
-                        partial_id, "duplicate bad msg", t2, total_fee="5.00"
+                        partial_id,
+                        "duplicate bad msg",
+                        t2,
+                        total_fee="5.00",
+                        filled_quantity="15",
                     ),
                     _rejected_update(
-                        cancelled_id, "duplicate bad msg", t2, total_fee="5.00"
+                        cancelled_id,
+                        "duplicate bad msg",
+                        t2,
+                        total_fee="5.00",
+                        filled_quantity="15",
                     ),
                     _accepted_update(upgraded_id, "PENDING", "0", t0),
                 ],
