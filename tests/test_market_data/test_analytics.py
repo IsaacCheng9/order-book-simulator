@@ -1,3 +1,4 @@
+import asyncio
 import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -12,6 +13,7 @@ from redis.exceptions import ResponseError
 
 from order_book_simulator.common.models import OrderBookState, OrderSide, OrderType
 from order_book_simulator.market_data.analytics import (
+    _MIGRATE_LEGACY_TRADE_LUA,
     _RECORD_STATE_ANALYTICS_LUA,
     MarketDataAnalytics,
 )
@@ -431,6 +433,13 @@ class _RangeAwareStreamRedis:
 
     def __init__(self) -> None:
         self.streams: dict[str, list[tuple[str, dict]]] = {}
+        self.kv: dict[str, Any] = {}
+
+    async def get(self, key: str) -> Any:
+        return self.kv.get(key)
+
+    async def set(self, key: str, value: Any) -> None:
+        self.kv[key] = value
 
     async def xadd(
         self,
@@ -1241,3 +1250,429 @@ assert(#state.streams['market_data:s1'] == 2)
         check=False,
     )
     assert proc.returncode == 0, f"luajit failed: {proc.stderr or proc.stdout}"
+
+
+@pytest.mark.skipif(shutil.which("luajit") is None, reason="luajit not installed")
+def test_migrate_legacy_trade_lua_fencing_and_idempotency_with_luajit():
+    """Verify _MIGRATE_LEGACY_TRADE_LUA atomically fences and deduplicates."""
+    harness = r"""
+local migrate_fn = assert(loadstring(arg[1]))
+
+local function parse_id(raw)
+    local ms, seq = string.match(raw, '^(%d+)-(%d+)$')
+    if ms ~= nil then
+        return tonumber(ms), tonumber(seq)
+    end
+    return tonumber(raw) or 0, 0
+end
+
+local function id_lt(a, b)
+    local ams, aseq = parse_id(a)
+    local bms, bseq = parse_id(b)
+    return ams < bms or (ams == bms and aseq < bseq)
+end
+
+local function id_ge(a, b)
+    return not id_lt(a, b)
+end
+
+local function make_redis(state)
+    local calls = {}
+    local r = {}
+    local auto_ms = 5000
+    function r.call(cmd, ...)
+        local a = {...}
+        calls[#calls + 1] = {cmd, unpack(a)}
+        if cmd == 'GET' then
+            return state.kv[a[1]] or false
+        elseif cmd == 'SET' then
+            state.kv[a[1]] = a[2]
+            return 'OK'
+        elseif cmd == 'XRANGE' then
+            local key, min_id, max_id = a[1], a[2], a[3]
+            local out = {}
+            for _, entry in ipairs(state.streams[key] or {}) do
+                local ok_min = (min_id == '-') or id_ge(entry[1], min_id)
+                local ok_max = (max_id == '+') or (not id_lt(max_id, entry[1]))
+                if ok_min and ok_max then
+                    out[#out + 1] = entry
+                end
+            end
+            return out
+        elseif cmd == 'XREVRANGE' then
+            local s = state.streams[a[1]] or {}
+            if #s == 0 then return {} end
+            return {s[#s]}
+        elseif cmd == 'XADD' then
+            local key = a[1]
+            state.streams[key] = state.streams[key] or {}
+            local s = state.streams[key]
+            local idx = 2
+            if a[idx] == 'MINID' then
+                idx = idx + 1
+                if a[idx] == '~' then idx = idx + 1 end
+                idx = idx + 1
+            end
+            local requested_id = a[idx]
+            local entry_id = requested_id
+            if requested_id == '*' then
+                auto_ms = auto_ms + 1
+                if #s > 0 then
+                    local lms, lseq = parse_id(s[#s][1])
+                    if auto_ms <= lms then
+                        entry_id = tostring(lms) .. '-' .. tostring(lseq + 1)
+                    else
+                        entry_id = tostring(auto_ms) .. '-0'
+                    end
+                else
+                    entry_id = tostring(auto_ms) .. '-0'
+                end
+            else
+                if #s > 0 and not id_lt(s[#s][1], requested_id) then
+                    error('non-monotonic XADD id: ' .. requested_id)
+                end
+            end
+            local fields = {}
+            for i = idx + 1, #a do
+                fields[#fields + 1] = a[i]
+            end
+            s[#s + 1] = {entry_id, fields}
+            return entry_id
+        end
+        error('unexpected cmd: ' .. tostring(cmd))
+    end
+    return r, calls
+end
+
+local function count_cmd(calls, name)
+    local n = 0
+    for _, c in ipairs(calls) do
+        if c[1] == name then n = n + 1 end
+    end
+    return n
+end
+
+local function get_field(entry, name)
+    local fields = entry[2]
+    for i = 1, #fields, 2 do
+        if fields[i] == name then return fields[i + 1] end
+    end
+    return nil
+end
+
+local state = {kv = {}, streams = {}}
+
+-- 1. Monotonic legacy_id append advances fence from 0 -> 1 and writes explicit ID.
+redis, calls = make_redis(state)
+KEYS = {'market_data_trades:s1', 'matcher:fence:s1'}
+ARGV = {
+    '1', '1000-0', '2000-0', '2000', '0', '0', '0', '3',
+    'trade_notional', '1000.00', 'trade_volume', '10', 'legacy_source_id', '2000-0',
+}
+assert(migrate_fn() == 1, 'monotonic append must return 1')
+assert(state.kv['matcher:fence:s1'] == '1')
+assert(count_cmd(calls, 'XADD') == 1)
+assert(#state.streams['market_data_trades:s1'] == 1)
+assert(state.streams['market_data_trades:s1'][1][1] == '2000-0')
+assert(get_field(state.streams['market_data_trades:s1'][1], 'event_time_ms') == nil)
+
+-- 2. Idempotent duplicate legacy_source_id skips XADD and returns 1.
+redis, calls = make_redis(state)
+KEYS = {'market_data_trades:s1', 'matcher:fence:s1'}
+ARGV = {
+    '1', '1000-0', '2000-0', '2000', '0', '0', '0', '3',
+    'trade_notional', '1000.00', 'trade_volume', '10', 'legacy_source_id', '2000-0',
+}
+assert(migrate_fn() == 1, 'duplicate legacy_source_id must return 1')
+assert(count_cmd(calls, 'XADD') == 0, 'duplicate must issue zero XADD')
+assert(#state.streams['market_data_trades:s1'] == 1)
+
+-- 3. Newer trade exists (3000-0, seq 5): migrating older legacy trade (1500-0, seq 2)
+--    falls back to '*' with event_time_ms='1500' and preserves sequence_number='5'.
+state.streams['market_data_trades:s1'][2] = {
+    '3000-0',
+    {'trade_notional', '3120.00', 'trade_volume', '30', 'sequence_number', '5'},
+}
+redis, calls = make_redis(state)
+KEYS = {'market_data_trades:s1', 'matcher:fence:s1'}
+ARGV = {
+    '2', '1000-0', '1500-0', '1500', '0', '1', '2', '3',
+    'trade_notional', '500.00', 'trade_volume', '5', 'legacy_source_id', '1500-0',
+}
+assert(migrate_fn() == 1, 'fallback * append must return 1')
+assert(state.kv['matcher:fence:s1'] == '2')
+assert(count_cmd(calls, 'XADD') == 1)
+assert(#state.streams['market_data_trades:s1'] == 3)
+local fallback_entry = state.streams['market_data_trades:s1'][3]
+assert(fallback_entry[1] ~= '1500-0', 'fallback must use * id')
+assert(get_field(fallback_entry, 'event_time_ms') == '1500')
+assert(get_field(fallback_entry, 'legacy_source_id') == '1500-0')
+assert(get_field(fallback_entry, 'sequence_number') == '5')
+
+-- 4. Duplicate of fallback-migrated legacy_source_id (1500-0) also skips XADD.
+redis, calls = make_redis(state)
+KEYS = {'market_data_trades:s1', 'matcher:fence:s1'}
+ARGV = {
+    '2', '1000-0', '1500-0', '1500', '0', '1', '2', '3',
+    'trade_notional', '500.00', 'trade_volume', '5', 'legacy_source_id', '1500-0',
+}
+assert(migrate_fn() == 1)
+assert(count_cmd(calls, 'XADD') == 0)
+
+-- 5. Stale fence (token 1 < cur 2) is rejected with return 0 and zero writes.
+redis, calls = make_redis(state)
+KEYS = {'market_data_trades:s1', 'matcher:fence:s1'}
+ARGV = {
+    '1', '1000-0', '1800-0', '1800', '0', '0', '0', '3',
+    'trade_notional', '200.00', 'trade_volume', '2', 'legacy_source_id', '1800-0',
+}
+assert(migrate_fn() == 0, 'stale fence must return 0')
+assert(count_cmd(calls, 'XADD') == 0, 'stale fence must issue zero XADD')
+assert(count_cmd(calls, 'SET') == 0, 'stale fence must issue zero SET')
+assert(state.kv['matcher:fence:s1'] == '2')
+assert(#state.streams['market_data_trades:s1'] == 3)
+"""
+    proc = subprocess.run(
+        ["luajit", "-", _MIGRATE_LEGACY_TRADE_LUA],
+        input=harness,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"luajit failed: {proc.stderr or proc.stdout}"
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_dispatches_lua_and_aborts_on_stale_fence():
+    """Dispatch legacy trade migration through Lua on Redis subclasses."""
+    stock_id = uuid4()
+    fence_key = f"matcher:fence:{stock_id}"
+    legacy_at = datetime.now(UTC) - timedelta(seconds=15)
+    legacy_ms = int(legacy_at.timestamp() * 1000)
+    legacy_id = f"{legacy_ms}-0"
+
+    class _FakeRealRedis(Redis):
+        def __init__(self) -> None:
+            self.eval_calls: list[tuple[Any, ...]] = []
+            self.fence_value = b"1"
+            self.eval_return = 0
+
+        async def get(self, name: Any) -> Any:
+            del name
+            return self.fence_value
+
+        async def xrange(
+            self,
+            name: Any,
+            min: Any = "-",
+            max: Any = "+",
+            count: int | None = None,
+        ) -> Any:
+            del min, max, count
+            if name == f"market_data:{stock_id}":
+                return [
+                    (
+                        legacy_id,
+                        {
+                            "timestamp": legacy_at.isoformat(),
+                            "last_trade_price": "100.00",
+                            "last_trade_quantity": "10",
+                        },
+                    )
+                ]
+            return []
+
+        async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+            self.eval_calls.append((script, numkeys, keys_and_args))
+            return self.eval_return
+
+    fake_redis = _FakeRealRedis()
+    analytics = MarketDataAnalytics(fake_redis)
+
+    applied = await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        trades=[],
+        sequence_number=1,
+        best_bid=Decimal("100.00"),
+        best_ask=Decimal("101.00"),
+        bid_depth=Decimal(10),
+        ask_depth=Decimal(5),
+        fence_key=fence_key,
+        fence_token=1,
+    )
+
+    assert applied is False
+    assert stock_id not in analytics._migrated_legacy_stocks
+    assert len(fake_redis.eval_calls) == 1
+    assert fake_redis.eval_calls[0][0] == _MIGRATE_LEGACY_TRADE_LUA
+    assert fake_redis.eval_calls[0][1] == 2
+    assert fake_redis.eval_calls[0][2][0] == f"market_data_trades:{stock_id}"
+    assert fake_redis.eval_calls[0][2][1] == fence_key
+    assert fake_redis.eval_calls[0][2][2] == 1
+
+
+@pytest.mark.asyncio
+async def test_suspended_legacy_migration_across_fence_advance_preserves_vwap(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Reject gen-1 legacy migration resumed after gen-2 advances fence and writes."""
+    stock_id = uuid4()
+    fence_key = f"matcher:fence:{stock_id}"
+    fake_redis = _RangeAwareStreamRedis()
+    analytics_gen1 = MarketDataAnalytics(
+        fake_redis  # pyrefly: ignore[bad-argument-type]
+    )
+    analytics_gen2 = MarketDataAnalytics(
+        fake_redis  # pyrefly: ignore[bad-argument-type]
+    )
+
+    legacy_at = datetime.now(UTC) - timedelta(seconds=20)
+    legacy_ms = int(legacy_at.timestamp() * 1000)
+    legacy_id = f"{legacy_ms}-0"
+    await fake_redis.xadd(
+        f"market_data:{stock_id}",
+        {
+            "timestamp": legacy_at.isoformat(),
+            "last_trade_price": "100.00",
+            "last_trade_quantity": "10",
+        },
+        id=legacy_id,
+    )
+
+    gen1_suspended = asyncio.Event()
+    resume_gen1 = asyncio.Event()
+    original_xrevrange = fake_redis.xrevrange
+    suspended_once = False
+
+    async def suspending_xrevrange(
+        key: str,
+        max: str = "+",
+        min: str = "-",
+        count: int = 1,
+        **kwargs: Any,
+    ) -> list[tuple[str, dict]]:
+        nonlocal suspended_once
+        if not suspended_once and key == f"market_data_trades:{stock_id}":
+            suspended_once = True
+            gen1_suspended.set()
+            await resume_gen1.wait()
+        return await original_xrevrange(key, max=max, min=min, count=count, **kwargs)
+
+    monkeypatch.setattr(fake_redis, "xrevrange", suspending_xrevrange)
+
+    # Gen 1 starts migrating 10@100 with fence token 1 and suspends right
+    # before the migration XADD.
+    gen1_task = asyncio.create_task(
+        analytics_gen1.record_state_from_order_book(
+            stock_id=stock_id,
+            trades=[],
+            sequence_number=1,
+            best_bid=Decimal("100.00"),
+            best_ask=Decimal("101.00"),
+            bid_depth=Decimal(10),
+            ask_depth=Decimal(10),
+            fence_key=fence_key,
+            fence_token=1,
+        )
+    )
+    await asyncio.wait_for(gen1_suspended.wait(), timeout=2.0)
+
+    # Gen 2 takes over with fence token 2, migrates 10@100, and records 30@104.
+    gen2_applied = await analytics_gen2.record_state_from_order_book(
+        stock_id=stock_id,
+        trades=[{"price": Decimal("104.00"), "quantity": Decimal(30)}],
+        sequence_number=1,
+        best_bid=Decimal("104.00"),
+        best_ask=Decimal("105.00"),
+        bid_depth=Decimal(10),
+        ask_depth=Decimal(10),
+        fence_key=fence_key,
+        fence_token=2,
+    )
+    assert gen2_applied is True
+    assert await analytics_gen2.get_vwap(stock_id, window=timedelta(minutes=1)) == (
+        Decimal(103)
+    )
+
+    # Resume gen 1: it must be fenced out without appending a duplicate legacy
+    # trade or caching stock_id in _migrated_legacy_stocks.
+    resume_gen1.set()
+    gen1_applied = await asyncio.wait_for(gen1_task, timeout=2.0)
+    assert gen1_applied is False
+    assert stock_id not in analytics_gen1._migrated_legacy_stocks
+
+    trade_entries = await fake_redis.xrange(
+        f"market_data_trades:{stock_id}", min="-", max="+"
+    )
+    legacy_copies = [
+        entry
+        for entry in trade_entries
+        if entry[1].get("legacy_source_id") == legacy_id
+    ]
+    assert len(legacy_copies) == 1
+    assert await analytics_gen2.get_vwap(stock_id, window=timedelta(minutes=1)) == (
+        Decimal(103)
+    )
+
+    # Defense-in-depth: even if duplicate legacy_source_id entries already
+    # existed in trade_entries, get_vwap() deduplicates them.
+    await fake_redis.xadd(
+        f"market_data_trades:{stock_id}",
+        {
+            "timestamp": legacy_at.isoformat(),
+            "trade_notional": "1000.00",
+            "trade_volume": "10",
+            "last_trade_price": "100.00",
+            "last_trade_quantity": "10",
+            "legacy_source_id": legacy_id,
+            "event_time_ms": str(legacy_ms),
+        },
+        id="*",
+    )
+    assert await analytics_gen2.get_vwap(stock_id, window=timedelta(minutes=1)) == (
+        Decimal(103)
+    )
+
+
+@pytest.mark.asyncio
+async def test_pre_migration_stale_fence_aborts_without_xadd_or_caching():
+    """Abort legacy migration before any XADD when fence is already newer."""
+    stock_id = uuid4()
+    fence_key = f"matcher:fence:{stock_id}"
+    fake_redis = _RangeAwareStreamRedis()
+    analytics = MarketDataAnalytics(fake_redis)  # pyrefly: ignore[bad-argument-type]
+
+    legacy_at = datetime.now(UTC) - timedelta(seconds=15)
+    legacy_ms = int(legacy_at.timestamp() * 1000)
+    await fake_redis.xadd(
+        f"market_data:{stock_id}",
+        {
+            "timestamp": legacy_at.isoformat(),
+            "last_trade_price": "100.00",
+            "last_trade_quantity": "10",
+        },
+        id=f"{legacy_ms}-0",
+    )
+    await fake_redis.set(fence_key, 2)
+
+    applied = await analytics.record_state_from_order_book(
+        stock_id=stock_id,
+        trades=[],
+        sequence_number=1,
+        best_bid=Decimal("100.00"),
+        best_ask=Decimal("101.00"),
+        bid_depth=Decimal(10),
+        ask_depth=Decimal(5),
+        fence_key=fence_key,
+        fence_token=1,
+    )
+
+    assert applied is False
+    assert stock_id not in analytics._migrated_legacy_stocks
+    assert (
+        await fake_redis.xrange(f"market_data_trades:{stock_id}", min="-", max="+")
+        == []
+    )
+    assert (
+        len(await fake_redis.xrange(f"market_data:{stock_id}", min="-", max="+")) == 1
+    )

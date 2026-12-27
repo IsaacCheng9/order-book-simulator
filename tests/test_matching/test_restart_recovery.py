@@ -11,10 +11,13 @@ from uuid import UUID, uuid4
 import orjson
 import pytest
 from aiokafka import ConsumerRecord, TopicPartition
+from aiokafka.consumer.group_coordinator import GroupCoordinator
 from aiokafka.consumer.subscription_state import SubscriptionState
+from aiokafka.errors import RequestTimedOutError
 
 from order_book_simulator.common.cache import order_book_cache
 from order_book_simulator.market_data.analytics import MarketDataAnalytics
+from order_book_simulator.matching import matching_engine as matching_engine_module
 from order_book_simulator.matching import order_consumer as order_consumer_module
 from order_book_simulator.matching.matching_engine import (
     FencedWriteError,
@@ -64,7 +67,7 @@ class ReplayableKafkaConsumer:
         self._cluster = self.__class__.cluster
         self._stop_at_offset = self.__class__.stop_at_offset
         self._cursor = 0
-        self._coordinator: SimpleNamespace | None = SimpleNamespace(generation=-1)
+        self._coordinator: Any = SimpleNamespace(generation=-1)
         self.started = False
         self.stopped = False
 
@@ -3560,3 +3563,764 @@ async def test_empty_on_partitions_assigned_keeps_assignment_unready_without_on_
 
     assert consumer._is_assignment_ready() is False
     on_ready.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_invalidated_coordinator_generation_fails_closed_without_fallback_incr(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Reject coordinator generation <= 0 without falling back to Redis INCR."""
+    stock_id = uuid4()
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    cluster = InMemoryKafkaCluster()
+    cluster.append(
+        {
+            "type": "order",
+            "id": str(uuid4()),
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "price": "100.00",
+            "quantity": "10",
+            "gateway_received_at": base.isoformat(),
+        }
+    )
+    cluster.committed_offset = 0
+
+    loop = asyncio.get_running_loop()
+    subscription = SubscriptionState()
+    subscription.subscribe(topics={"orders"})
+    subscription.assign_from_subscribed({cluster.tp})
+
+    # Construct a real aiokafka GroupCoordinator without spawning background
+    # network tasks so reset_generation() and need_rejoin() run real logic.
+    coordinator = object.__new__(GroupCoordinator)
+    coordinator._subscription = subscription
+    coordinator.generation = 1
+    coordinator.member_id = "member-1"
+    coordinator._rejoin_needed_fut = loop.create_future()
+
+    incr_spy = AsyncMock(
+        side_effect=AssertionError("Invalidated coordinator must not call Redis INCR")
+    )
+    monkeypatch.setattr(order_book_cache, "acquire_fence_token", incr_spy)
+
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    consumer = OrderConsumer(matching_engine=engine)
+    consumer.consumer = cast(
+        Any,
+        SimpleNamespace(
+            _coordinator=coordinator,
+            _subscription=subscription,
+        ),
+    )
+    consumer._assignment_ready = True
+    target_gen = consumer._rebalance_generation
+
+    # Healthy generation 1 is ready and acquires epoch 1 directly.
+    assert consumer._is_assignment_ready() is True
+    assert consumer._is_generation_active(target_gen) is True
+    assert await consumer._ensure_assignment_epoch(target_gen) == 1
+    incr_spy.assert_not_awaited()
+
+    # Simulate IllegalGenerationError in _do_heartbeat() resetting generation
+    # to -1 before _on_join_prepare() / on_partitions_revoked() runs.
+    assert subscription.reassignment_in_progress is False
+    coordinator.reset_generation()
+    assert coordinator.generation == -1
+    assert subscription.reassignment_in_progress is False
+
+    assert consumer._is_assignment_ready() is False
+    assert consumer._is_generation_active(target_gen) is False
+    assert await consumer._ensure_assignment_epoch(target_gen) is None
+    incr_spy.assert_not_awaited()
+
+    # Even if _rejoin_needed_fut were not yet marked done, generation == -1
+    # alone must still fail closed with zero INCR calls.
+    coordinator._rejoin_needed_fut = loop.create_future()
+    assert consumer._is_assignment_ready() is False
+    assert consumer._is_generation_active(target_gen) is False
+    assert await consumer._ensure_assignment_epoch(target_gen) is None
+    incr_spy.assert_not_awaited()
+
+    # If coordinator generation drifts to 2 without updating _ownership_epoch,
+    # _is_generation_active must reject the stale generation.
+    coordinator.generation = 2
+    assert consumer._is_assignment_ready() is True
+    assert consumer._is_generation_active(target_gen) is False
+
+    # A coordinator reporting rejoin_needed_or_pending() == True also fails closed.
+    consumer.consumer = cast(
+        Any,
+        SimpleNamespace(
+            _coordinator=SimpleNamespace(
+                generation=1,
+                rejoin_needed_or_pending=lambda: True,
+            ),
+            _subscription=subscription,
+        ),
+    )
+    assert consumer._is_assignment_ready() is False
+    assert consumer._is_generation_active(target_gen) is False
+
+    # End-to-end: resetting coordinator.generation = -1 during live processing
+    # (before revocation listener runs) suppresses downstream publish & commit.
+    commit_calls: list[Any] = []
+    e2e_coord = object.__new__(GroupCoordinator)
+    e2e_sub = SubscriptionState()
+
+    class ResettingCoordinatorConsumer(ReplayableKafkaConsumer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._subscription = e2e_sub
+            e2e_coord._subscription = e2e_sub
+            e2e_coord.generation = -1
+            e2e_coord.member_id = "member-1"
+            e2e_coord._rejoin_needed_fut = loop.create_future()
+            self._coordinator = e2e_coord
+
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del pattern
+            self._subscription.subscribe(topics=set(topics), listener=listener)
+
+        def assignment(self) -> set[TopicPartition]:
+            return set(self._subscription.assigned_partitions())
+
+        async def start(self) -> None:
+            self.started = True
+            self._cluster.generation += 1
+            self._coordinator.generation = self._cluster.generation
+            self._subscription.assign_from_subscribed({self._cluster.tp})
+            if self._subscription.listener is not None:
+                self._subscription.listener.on_partitions_assigned({self._cluster.tp})
+            self._cursor = self._cluster.committed_offset or 0
+
+        async def commit(
+            self, offsets: dict[TopicPartition, int] | None = None
+        ) -> None:
+            commit_calls.append(offsets)
+            await super().commit(offsets)
+
+        async def getmany(self, *partitions, timeout_ms=0, max_records=None):
+            del partitions, timeout_ms, max_records
+            return {}
+
+    ResettingCoordinatorConsumer.cluster = cluster
+    ResettingCoordinatorConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", ResettingCoordinatorConsumer
+    )
+
+    producer = AsyncMock()
+    multicast = MagicMock(spec=MulticastPublisher)
+    e2e_engine = MatchingEngine(
+        producer,
+        MarketDataAnalytics(order_book_cache.redis),
+        multicast_publisher=cast(MulticastPublisher, multicast),
+    )
+    e2e_consumer = OrderConsumer(
+        matching_engine=e2e_engine,
+        assignment_wait_timeout_seconds=0.05,
+    )
+
+    original_store = order_book_cache.store_order_book_and_deltas
+
+    async def invalidate_coord_during_store(*args: Any, **kwargs: Any) -> bool:
+        applied = await original_store(*args, **kwargs)
+        # Simulate IllegalGenerationError before on_partitions_revoked fires.
+        e2e_coord.reset_generation()
+        return applied
+
+    monkeypatch.setattr(
+        order_book_cache,
+        "store_order_book_and_deltas",
+        invalidate_coord_during_store,
+    )
+
+    with pytest.raises(RuntimeError, match="failed to stabilise"):
+        await e2e_consumer.start()
+
+    producer.send_and_wait.assert_not_awaited()
+    multicast.send.assert_not_called()
+    assert commit_calls == []
+    assert cluster.committed_offset == 0
+    incr_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_inflight_commit_backoff_cancelled_on_revocation_before_gen2(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Cancel and drain in-flight commit retry backoff during revocation."""
+    stock_id = uuid4()
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    cluster = InMemoryKafkaCluster()
+    cluster.append(
+        {
+            "type": "order",
+            "id": str(uuid4()),
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "price": "100.00",
+            "quantity": "10",
+            "gateway_received_at": base.isoformat(),
+        }
+    )
+    cluster.committed_offset = 0
+
+    loop = asyncio.get_running_loop()
+    commit_requests: list[tuple[int, dict[TopicPartition, int]]] = []
+    commit_in_backoff = asyncio.Event()
+    reassignment_ready = asyncio.Event()
+    listener_holder: dict[str, Any] = {}
+    failed_gen1_once = False
+
+    class RealBackoffCommitConsumer(ReplayableKafkaConsumer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._subscription = SubscriptionState()
+            coord = object.__new__(GroupCoordinator)
+            coord._subscription = self._subscription
+            coord.generation = -1
+            coord.member_id = "member-1"
+            coord._rejoin_needed_fut = loop.create_future()
+            coord._commit_lock = asyncio.Lock()
+            coord._retry_backoff_ms = 500
+            coord.ensure_coordinator_known = AsyncMock(return_value=None)  # pyrefly: ignore[bad-assignment]
+
+            async def _do_commit_offsets(
+                assignment: Any,
+                offsets: dict[TopicPartition, int],
+            ) -> None:
+                nonlocal failed_gen1_once
+                del assignment
+                commit_requests.append((coord.generation, dict(offsets)))
+                if coord.generation == 1 and not failed_gen1_once:
+                    failed_gen1_once = True
+                    commit_in_backoff.set()
+                    # Trigger aiokafka's real retry backoff sleep loop.
+                    raise RequestTimedOutError()
+                if self._cluster.tp in offsets:
+                    self._cluster.committed_offset = offsets[self._cluster.tp]
+
+            coord._do_commit_offsets = _do_commit_offsets  # pyrefly: ignore[bad-assignment]
+            self._coordinator = coord
+
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del pattern
+            listener_holder["listener"] = listener
+            self._subscription.subscribe(topics=set(topics), listener=listener)
+
+        def assignment(self) -> set[TopicPartition]:
+            return set(self._subscription.assigned_partitions())
+
+        async def start(self) -> None:
+            self.started = True
+            self._cluster.generation += 1
+            self._coordinator.generation = self._cluster.generation
+            self._subscription.assign_from_subscribed({self._cluster.tp})
+            if self._subscription.listener is not None:
+                self._subscription.listener.on_partitions_assigned({self._cluster.tp})
+            self._cursor = self._cluster.committed_offset or 0
+
+        async def getmany(self, *partitions, timeout_ms=0, max_records=None):
+            if self._subscription.reassignment_in_progress:
+                await reassignment_ready.wait()
+                return {}
+            return await super().getmany(
+                *partitions, timeout_ms=timeout_ms, max_records=max_records
+            )
+
+        async def commit(
+            self, offsets: dict[TopicPartition, int] | None = None
+        ) -> None:
+            resolved = (
+                dict(offsets)
+                if offsets is not None
+                else {self._cluster.tp: self._cursor}
+            )
+            sub = self._subscription.subscription
+            assignment = sub.assignment if sub is not None else None
+            await self._coordinator.commit_offsets(assignment, resolved)
+
+    RealBackoffCommitConsumer.cluster = cluster
+    RealBackoffCommitConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", RealBackoffCommitConsumer
+    )
+
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    consumer = OrderConsumer(
+        matching_engine=engine,
+        cache_sync_drain_timeout_seconds=2.0,
+        assignment_wait_timeout_seconds=1.0,
+    )
+
+    start_task = asyncio.create_task(consumer.start())
+    await asyncio.wait_for(commit_in_backoff.wait(), timeout=2.0)
+    # Give commit_offsets a tick to enter asyncio.sleep(retry_backoff_ms).
+    await asyncio.sleep(0.01)
+
+    assert consumer._active_commit_task is not None
+    assert not consumer._active_commit_task.done()
+    assert not consumer._active_work_idle.is_set()
+
+    # Trigger revocation from a separate task; on_partitions_revoked must
+    # cancel the in-flight commit and wait for _active_work_idle before return.
+    raw_consumer = cast(Any, consumer.consumer)
+    raw_consumer._subscription.begin_reassignment()
+    revoke_task = asyncio.create_task(
+        listener_holder["listener"].on_partitions_revoked({cluster.tp})
+    )
+    await asyncio.wait_for(revoke_task, timeout=1.0)
+
+    # Commit task must be completely drained before gen 2 starts.
+    assert consumer._active_work_idle.is_set()
+    assert consumer._active_commit_task is None
+    assert commit_requests == [(1, {cluster.tp: 1})]
+    assert cluster.committed_offset == 0
+
+    # Complete reassignment to gen 2 and verify no stale gen-1 commit retries.
+    raw_consumer._coordinator.generation = 2
+    raw_consumer._coordinator._rejoin_needed_fut = loop.create_future()
+    raw_consumer._subscription.assign_from_subscribed({cluster.tp})
+    raw_consumer.seek(cluster.tp, 0)
+    listener_holder["listener"].on_partitions_assigned({cluster.tp})
+    reassignment_ready.set()
+
+    await asyncio.wait_for(start_task, timeout=2.0)
+
+    # Gen 1 issued only its initial failed request; gen 2 issued one fresh
+    # commit after replaying and reprocessing offset 0.
+    assert commit_requests == [(1, {cluster.tp: 1}), (2, {cluster.tp: 1})]
+    assert cluster.committed_offset == 1
+
+
+@pytest.mark.asyncio
+async def test_baseline_commit_cancelled_on_revocation_and_outer_cancel_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Cancel baseline cold-start commit on revocation; propagate outer cancel."""
+    cluster = InMemoryKafkaCluster()
+    cluster.committed_offset = None
+
+    listener_holder: dict[str, Any] = {}
+    baseline_entered = asyncio.Event()
+    baseline_attempts: list[int] = []
+
+    class BaselineCancelConsumer(ReplayableKafkaConsumer):
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del topics, pattern
+            listener_holder["listener"] = listener
+
+        async def start(self) -> None:
+            await super().start()
+            if "listener" in listener_holder:
+                listener_holder["listener"].on_partitions_assigned({self._cluster.tp})
+
+        async def commit(
+            self, offsets: dict[TopicPartition, int] | None = None
+        ) -> None:
+            assert self._coordinator is not None
+            baseline_attempts.append(self._coordinator.generation)
+            if len(baseline_attempts) == 1:
+                baseline_entered.set()
+                await asyncio.sleep(5.0)
+            await super().commit(offsets)
+
+    BaselineCancelConsumer.cluster = cluster
+    BaselineCancelConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", BaselineCancelConsumer
+    )
+
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    consumer = OrderConsumer(
+        matching_engine=engine,
+        cache_sync_drain_timeout_seconds=2.0,
+    )
+
+    start_task = asyncio.create_task(consumer.start())
+    await asyncio.wait_for(baseline_entered.wait(), timeout=2.0)
+
+    raw_consumer = cast(Any, consumer.consumer)
+    await asyncio.wait_for(
+        listener_holder["listener"].on_partitions_revoked({cluster.tp}),
+        timeout=1.0,
+    )
+    assert consumer._active_work_idle.is_set()
+    assert cluster.committed_offset is None
+
+    raw_consumer._coordinator.generation = 2
+    listener_holder["listener"].on_partitions_assigned({cluster.tp})
+    await asyncio.wait_for(start_task, timeout=2.0)
+
+    assert baseline_attempts == [1, 2]
+    assert cluster.committed_offset == 0
+
+    # External cancellation of the outer task must propagate CancelledError.
+    outer_entered = asyncio.Event()
+
+    class HangingCommitConsumer(ReplayableKafkaConsumer):
+        async def commit(
+            self, offsets: dict[TopicPartition, int] | None = None
+        ) -> None:
+            del offsets
+            outer_entered.set()
+            await asyncio.sleep(5.0)
+
+    cluster2 = InMemoryKafkaCluster()
+    cluster2.committed_offset = None
+    HangingCommitConsumer.cluster = cluster2
+    HangingCommitConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", HangingCommitConsumer
+    )
+
+    consumer2 = OrderConsumer(
+        matching_engine=MatchingEngine(
+            AsyncMock(), MarketDataAnalytics(order_book_cache.redis)
+        )
+    )
+    outer_task = asyncio.create_task(consumer2.start())
+    await asyncio.wait_for(outer_entered.wait(), timeout=2.0)
+    outer_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer_task
+
+
+@pytest.mark.asyncio
+async def test_ownership_loss_between_market_data_chunks_suppresses_remaining_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Raise FencedWriteError before sending chunk 2 when ownership is lost."""
+    stock_id = uuid4()
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+    original_builder = matching_engine_module._build_market_data_payloads
+
+    def small_budget_builder(*args: Any, **kwargs: Any) -> list[bytes]:
+        kwargs["max_message_bytes"] = 512
+        return original_builder(*args, **kwargs)
+
+    monkeypatch.setattr(
+        matching_engine_module, "_build_market_data_payloads", small_budget_builder
+    )
+
+    owned = True
+    producer = AsyncMock()
+
+    async def revoke_after_first_chunk(*args: Any, **kwargs: Any) -> None:
+        nonlocal owned
+        del args, kwargs
+        owned = False
+
+    producer.send_and_wait = AsyncMock(side_effect=revoke_after_first_chunk)
+    engine = MatchingEngine(producer, MarketDataAnalytics(order_book_cache.redis))
+
+    # Seed 5 resting sell orders so a market buy sweep spans >= 2 chunks.
+    for idx in range(5):
+        await engine.process_order(
+            {
+                "id": str(uuid4()),
+                "stock_id": str(stock_id),
+                "ticker": "AAPL",
+                "side": "SELL",
+                "order_type": "LIMIT",
+                "price": f"{100 + idx}.00",
+                "quantity": "1",
+                "gateway_received_at": (base + timedelta(seconds=idx)).isoformat(),
+            },
+            publish=False,
+        )
+
+    with pytest.raises(
+        FencedWriteError, match="Partition ownership lost before publishing market data"
+    ):
+        await engine.process_order(
+            {
+                "id": str(uuid4()),
+                "stock_id": str(stock_id),
+                "ticker": "AAPL",
+                "side": "BUY",
+                "order_type": "MARKET",
+                "price": None,
+                "quantity": "5",
+                "gateway_received_at": (base + timedelta(seconds=10)).isoformat(),
+            },
+            should_continue=lambda: owned,
+        )
+
+    assert producer.send_and_wait.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_order_analytics_rejection_suppresses_downstream_publishes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Raise FencedWriteError and skip Pub/Sub, multicast, and Kafka on cancel fence."""
+    stock_id = uuid4()
+    order_id = str(uuid4())
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+
+    producer = AsyncMock()
+    multicast = MagicMock(spec=MulticastPublisher)
+    analytics = MarketDataAnalytics(order_book_cache.redis)
+    engine = MatchingEngine(
+        producer,
+        analytics,
+        multicast_publisher=cast(MulticastPublisher, multicast),
+    )
+    engine.set_ownership_epoch(1)
+
+    await engine.process_order(
+        {
+            "id": order_id,
+            "stock_id": str(stock_id),
+            "ticker": "AAPL",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "price": "100.00",
+            "quantity": "10",
+            "gateway_received_at": base.isoformat(),
+        }
+    )
+
+    fence_key = order_book_cache.get_fence_key(stock_id)
+    original_store = order_book_cache.store_order_book_and_deltas
+
+    async def advance_fence_after_store(*args: Any, **kwargs: Any) -> bool:
+        applied = await original_store(*args, **kwargs)
+        # Simulate a new owner advancing the fence between cache store and
+        # analytics write.
+        await order_book_cache.redis.set(fence_key, 2)
+        return applied
+
+    monkeypatch.setattr(
+        order_book_cache, "store_order_book_and_deltas", advance_fence_after_store
+    )
+    publish_deltas_spy = AsyncMock(wraps=order_book_cache.publish_deltas)
+    monkeypatch.setattr(order_book_cache, "publish_deltas", publish_deltas_spy)
+    producer.send_and_wait.reset_mock()
+    multicast.send.reset_mock()
+
+    with pytest.raises(FencedWriteError, match="Fenced out recording cancel analytics"):
+        await engine.cancel_order(
+            {
+                "type": "cancel",
+                "order_id": order_id,
+                "stock_id": str(stock_id),
+                "ticker": "AAPL",
+                "cancelled_at": (base + timedelta(seconds=1)).isoformat(),
+            }
+        )
+
+    publish_deltas_spy.assert_not_awaited()
+    multicast.send.assert_not_called()
+    producer.send_and_wait.assert_not_awaited()
+    # Analytics depth must remain at bid_depth=10 (pre-cancel).
+    assert (await analytics.get_market_depth(stock_id))["bid_depth"] == Decimal(10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["order", "cancel"])
+async def test_revocation_during_publish_deltas_suppresses_multicast_and_kafka(
+    operation: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Raise FencedWriteError and skip multicast/Kafka when revoked in publish_deltas."""
+    stock_id = uuid4()
+    order_id = str(uuid4())
+    base = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC)
+
+    producer = AsyncMock()
+    multicast = MagicMock(spec=MulticastPublisher)
+    analytics = MarketDataAnalytics(order_book_cache.redis)
+    engine = MatchingEngine(
+        producer,
+        analytics,
+        multicast_publisher=cast(MulticastPublisher, multicast),
+    )
+
+    if operation == "cancel":
+        await engine.process_order(
+            {
+                "id": order_id,
+                "stock_id": str(stock_id),
+                "ticker": "AAPL",
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": "100.00",
+                "quantity": "10",
+                "gateway_received_at": base.isoformat(),
+            },
+            publish=False,
+        )
+
+    owned = True
+    original_publish = order_book_cache.publish_deltas
+    publish_calls = 0
+
+    async def revoking_publish_deltas(*args: Any, **kwargs: Any) -> None:
+        nonlocal owned, publish_calls
+        publish_calls += 1
+        await original_publish(*args, **kwargs)
+        owned = False
+
+    monkeypatch.setattr(order_book_cache, "publish_deltas", revoking_publish_deltas)
+
+    if operation == "cancel":
+        with pytest.raises(
+            FencedWriteError, match="Partition ownership lost after publishing cancel"
+        ):
+            await engine.cancel_order(
+                {
+                    "type": "cancel",
+                    "order_id": order_id,
+                    "stock_id": str(stock_id),
+                    "ticker": "AAPL",
+                    "cancelled_at": (base + timedelta(seconds=1)).isoformat(),
+                },
+                should_continue=lambda: owned,
+            )
+    else:
+        with pytest.raises(
+            FencedWriteError, match="Partition ownership lost after publishing order"
+        ):
+            await engine.process_order(
+                {
+                    "id": order_id,
+                    "stock_id": str(stock_id),
+                    "ticker": "AAPL",
+                    "side": "BUY",
+                    "order_type": "LIMIT",
+                    "price": "100.00",
+                    "quantity": "10",
+                    "gateway_received_at": base.isoformat(),
+                },
+                should_continue=lambda: owned,
+            )
+
+    assert publish_calls == 1
+    multicast.send.assert_not_called()
+    producer.send_and_wait.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_revocation_during_fallback_acquire_fence_token_retries_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Discard stale fallback epoch on revocation and retry replay without on_ready."""
+    cluster = InMemoryKafkaCluster()
+    cluster.committed_offset = 0
+
+    listener_holder: dict[str, Any] = {}
+    assigned_flag = {"active": True}
+    reassigned_event = asyncio.Event()
+
+    class FallbackNoCoordConsumer(ReplayableKafkaConsumer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._coordinator = None
+
+        def subscribe(
+            self, topics: Any = (), pattern: Any = None, listener: Any = None
+        ) -> None:
+            del topics, pattern
+            listener_holder["listener"] = listener
+
+        def assignment(self) -> set[TopicPartition]:
+            return {self._cluster.tp} if assigned_flag["active"] else set()
+
+        async def start(self) -> None:
+            self.started = True
+            self._cursor = self._cluster.committed_offset or 0
+            if "listener" in listener_holder and self.assignment():
+                listener_holder["listener"].on_partitions_assigned(self.assignment())
+
+        async def getmany(self, *partitions, timeout_ms=0, max_records=None):
+            if not assigned_flag["active"]:
+                await reassigned_event.wait()
+                return {}
+            return await super().getmany(
+                *partitions, timeout_ms=timeout_ms, max_records=max_records
+            )
+
+    FallbackNoCoordConsumer.cluster = cluster
+    FallbackNoCoordConsumer.stop_at_offset = None
+    monkeypatch.setattr(
+        order_consumer_module, "AIOKafkaConsumer", FallbackNoCoordConsumer
+    )
+
+    on_ready = AsyncMock()
+    engine = MatchingEngine(AsyncMock(), MarketDataAnalytics(order_book_cache.redis))
+    consumer = OrderConsumer(
+        matching_engine=engine,
+        group_id="fallback-revoke-group",
+        on_ready=on_ready,
+        cache_sync_drain_timeout_seconds=2.0,
+    )
+
+    first_acquire_entered = asyncio.Event()
+    release_first_acquire = asyncio.Event()
+    original_acquire = order_book_cache.acquire_fence_token
+    acquire_results: list[int] = []
+    observed_epoch_results: list[int | None] = []
+    original_ensure = consumer._ensure_assignment_epoch
+
+    async def spy_ensure(target_generation: int) -> int | None:
+        result = await original_ensure(target_generation)
+        observed_epoch_results.append(result)
+        return result
+
+    monkeypatch.setattr(consumer, "_ensure_assignment_epoch", spy_ensure)
+
+    async def pausing_acquire(fence_key: str) -> int:
+        token = await original_acquire(fence_key)
+        acquire_results.append(token)
+        if len(acquire_results) == 1:
+            first_acquire_entered.set()
+            await release_first_acquire.wait()
+        return token
+
+    monkeypatch.setattr(order_book_cache, "acquire_fence_token", pausing_acquire)
+
+    start_task = asyncio.create_task(consumer.start())
+    await asyncio.wait_for(first_acquire_entered.wait(), timeout=2.0)
+
+    # Revoke while awaiting acquire_fence_token on the first generation.
+    assigned_flag["active"] = False
+    revoke_task = asyncio.create_task(
+        listener_holder["listener"].on_partitions_revoked({cluster.tp})
+    )
+    await asyncio.sleep(0)
+    assert revoke_task.done() is False
+
+    release_first_acquire.set()
+    await asyncio.wait_for(revoke_task, timeout=2.0)
+
+    # Stale token 1 must have been discarded with on_ready not yet called.
+    assert observed_epoch_results == [None]
+    assert consumer._ownership_epoch is None
+    assert engine._ownership_epoch is None
+    on_ready.assert_not_awaited()
+
+    # Reassign partition so replay retries cleanly and acquires token 2.
+    assigned_flag["active"] = True
+    listener_holder["listener"].on_partitions_assigned({cluster.tp})
+    reassigned_event.set()
+    await asyncio.wait_for(start_task, timeout=2.0)
+
+    assert acquire_results == [1, 2]
+    assert observed_epoch_results == [None, 2]
+    assert consumer._ownership_epoch == 2
+    assert engine._ownership_epoch == 2
+    on_ready.assert_awaited_once()

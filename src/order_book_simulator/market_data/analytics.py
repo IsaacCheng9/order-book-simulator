@@ -104,6 +104,130 @@ end
 return 1
 """
 
+# Atomically enforce an optional monotonic fencing token, check legacy trade
+# idempotency, and append one migrated legacy trade using either its original
+# stream ID or a fallback '*' ID with event_time_ms. Returns 0 when fenced out
+# and 1 otherwise.
+_MIGRATE_LEGACY_TRADE_LUA = """
+local trade_stream_key = KEYS[1]
+local fence_key = KEYS[2] or ''
+
+local fence_token = tonumber(ARGV[1]) or 0
+local min_trade_id = ARGV[2]
+local legacy_id = ARGV[3]
+local legacy_ms = tonumber(ARGV[4])
+local legacy_seq_part = tonumber(ARGV[5]) or 0
+local has_legacy_seq = tonumber(ARGV[6]) or 0
+local legacy_seq = tonumber(ARGV[7]) or 0
+local num_base_pairs = tonumber(ARGV[8]) or 0
+
+if fence_key ~= '' and fence_token > 0 then
+    local cur = tonumber(redis.call('GET', fence_key) or '0')
+    if cur > fence_token then
+        return 0
+    end
+    if fence_token > cur then
+        redis.call('SET', fence_key, tostring(fence_token))
+    end
+end
+
+local existing = redis.call('XRANGE', trade_stream_key, min_trade_id, '+')
+for _, entry in ipairs(existing) do
+    if entry[1] == legacy_id then
+        return 1
+    end
+    local fields = entry[2]
+    if fields then
+        for i = 1, #fields, 2 do
+            if fields[i] == 'legacy_source_id' and fields[i + 1] == legacy_id then
+                return 1
+            end
+        end
+    end
+end
+
+local function parse_stream_id(raw_id)
+    local ms_str, seq_str = string.match(raw_id, '^(%d+)-(%d+)$')
+    if ms_str ~= nil then
+        return tonumber(ms_str), tonumber(seq_str)
+    end
+    return tonumber(raw_id) or 0, 0
+end
+
+local latest = redis.call('XREVRANGE', trade_stream_key, '+', '-', 'COUNT', 1)
+local can_use_legacy_id = true
+local latest_trade_seq = nil
+if latest and #latest > 0 then
+    local latest_ms, latest_seq_part = parse_stream_id(latest[1][1])
+    if (
+        latest_ms > legacy_ms
+        or (latest_ms == legacy_ms and latest_seq_part >= legacy_seq_part)
+    ) then
+        can_use_legacy_id = false
+    end
+    local latest_fields = latest[1][2]
+    if latest_fields then
+        for i = 1, #latest_fields, 2 do
+            if latest_fields[i] == 'sequence_number' and latest_fields[i + 1] ~= '' then
+                latest_trade_seq = tonumber(latest_fields[i + 1])
+                break
+            end
+        end
+    end
+end
+
+local effective_seq = nil
+if has_legacy_seq == 1 then
+    effective_seq = legacy_seq
+end
+if (
+    latest_trade_seq ~= nil
+    and (effective_seq == nil or effective_seq < latest_trade_seq)
+) then
+    effective_seq = latest_trade_seq
+end
+
+local xadd_args = {}
+local base_start = 9
+local base_end = base_start + (2 * num_base_pairs) - 1
+for i = base_start, base_end do
+    xadd_args[#xadd_args + 1] = ARGV[i]
+end
+
+if not can_use_legacy_id then
+    xadd_args[#xadd_args + 1] = 'event_time_ms'
+    xadd_args[#xadd_args + 1] = ARGV[4]
+end
+if effective_seq ~= nil then
+    xadd_args[#xadd_args + 1] = 'sequence_number'
+    xadd_args[#xadd_args + 1] = string.format('%.0f', effective_seq)
+end
+
+if can_use_legacy_id then
+    redis.call(
+        'XADD',
+        trade_stream_key,
+        'MINID',
+        '~',
+        min_trade_id,
+        legacy_id,
+        unpack(xadd_args)
+    )
+else
+    redis.call(
+        'XADD',
+        trade_stream_key,
+        'MINID',
+        '~',
+        min_trade_id,
+        '*',
+        unpack(xadd_args)
+    )
+end
+
+return 1
+"""
+
 
 class MarketDataAnalytics:
     """
@@ -363,10 +487,6 @@ class MarketDataAnalytics:
 
         now = datetime.now(UTC)
         if stock_id not in self._migrated_legacy_stocks:
-            if resolved_fence_key is not None and resolved_fence_token is not None:
-                current_fence = await self._get_current_fence(resolved_fence_key)
-                if current_fence > resolved_fence_token:
-                    return False
             migrated = await self._migrate_legacy_trades(
                 stock_id,
                 now,
@@ -557,6 +677,8 @@ class MarketDataAnalytics:
                 fields, "legacy_source_id"
             )
             if has_legacy_src and legacy_src_id != "":
+                if legacy_src_id in seen_legacy_source_ids:
+                    continue
                 seen_legacy_source_ids.add(legacy_src_id)
 
             has_event_time, event_time_raw = self._read_stream_field(
@@ -596,6 +718,138 @@ class MarketDataAnalytics:
 
         return total_notional / total_volume
 
+    async def _migrate_legacy_trade_entry(
+        self,
+        *,
+        trade_stream_key: str,
+        min_trade_id: str,
+        legacy_id: str,
+        parsed_id: tuple[int, int],
+        base_fields: dict[str, str],
+        legacy_seq: int | None,
+        fence_key: str | None,
+        fence_token: int | None,
+    ) -> bool:
+        """Atomically fence, deduplicate, and append one migrated legacy trade.
+
+        Uses ``_MIGRATE_LEGACY_TRADE_LUA`` on real Redis instances so fencing,
+        idempotency, monotonic ID selection, and ``XADD`` run atomically on the
+        server. On non-Redis test doubles, performs the same fence,
+        idempotency, and monotonic-ID checks right before appending.
+
+        Args:
+            trade_stream_key: Target trade stream Redis key.
+            min_trade_id: Retention lower bound stream ID.
+            legacy_id: Source stream ID from ``market_data:{stock_id}``.
+            parsed_id: Parsed ``(ms, seq)`` tuple for ``legacy_id``.
+            base_fields: Common trade fields including ``legacy_source_id``.
+            legacy_seq: Optional delta sequence number on the legacy entry.
+            fence_key: Optional Redis key storing the active fencing token.
+            fence_token: Optional positive monotonic fencing token.
+
+        Returns:
+            True if the trade was migrated or already present under a valid
+            fence, or False if rejected by a newer fencing token.
+        """
+        if isinstance(self.redis, Redis):
+            keys: list[str] = [trade_stream_key]
+            token_arg = 0
+            if fence_key is not None and fence_token is not None:
+                keys.append(fence_key)
+                token_arg = fence_token
+            args: list[Any] = [
+                token_arg,
+                min_trade_id,
+                legacy_id,
+                str(parsed_id[0]),
+                str(parsed_id[1]),
+                1 if legacy_seq is not None else 0,
+                legacy_seq if legacy_seq is not None else 0,
+                len(base_fields),
+            ]
+            for field, value in base_fields.items():
+                args.append(field)
+                args.append(value)
+            applied = await self.redis.eval(  # pyrefly: ignore[not-async]
+                _MIGRATE_LEGACY_TRADE_LUA,
+                len(keys),
+                *keys,
+                *args,
+            )
+            return bool(applied)
+
+        # Non-Redis test double path: read existing entries and latest ID,
+        # then re-check fence, idempotency, and monotonic ID right before XADD.
+        if fence_key is not None and fence_token is not None:
+            current_fence = await self._get_current_fence(fence_key)
+            if current_fence > fence_token:
+                return False
+
+        existing_trade_entries = await self.redis.xrange(
+            trade_stream_key, min=min_trade_id, max="+"
+        )
+        latest_trade = (
+            [existing_trade_entries[-1]]
+            if existing_trade_entries
+            else await self.redis.xrevrange(trade_stream_key, max="+", min="-", count=1)
+        )
+
+        if fence_key is not None and fence_token is not None:
+            current_fence = await self._get_current_fence(fence_key)
+            if current_fence > fence_token:
+                return False
+            if fence_token > current_fence:
+                await self.redis.set(fence_key, fence_token)
+
+        for entry_id, existing_fields in existing_trade_entries:
+            if self._decode_stream_id(entry_id) == legacy_id:
+                return True
+            has_src, src_id = self._read_stream_field(
+                existing_fields, "legacy_source_id"
+            )
+            if has_src and src_id == legacy_id:
+                return True
+
+        latest_trade_parsed: tuple[int, int] | None = None
+        latest_trade_seq: int | None = None
+        if latest_trade:
+            latest_trade_parsed = self._parse_stream_id(latest_trade[0][0])
+            has_latest_seq, raw_latest_seq = self._read_stream_field(
+                latest_trade[0][1], "sequence_number"
+            )
+            if has_latest_seq and raw_latest_seq != "":
+                latest_trade_seq = int(raw_latest_seq)
+
+        trade_data: dict[str, Any] = dict(base_fields)
+        effective_seq = legacy_seq
+        if latest_trade_seq is not None and (
+            effective_seq is None or effective_seq < latest_trade_seq
+        ):
+            effective_seq = latest_trade_seq
+        if effective_seq is not None:
+            trade_data["sequence_number"] = str(effective_seq)
+
+        if latest_trade_parsed is None or latest_trade_parsed < parsed_id:
+            await self.redis.xadd(
+                trade_stream_key,
+                cast(dict[FieldT, EncodableT], trade_data),
+                id=legacy_id,
+                minid=min_trade_id,
+                approximate=True,
+            )
+        else:
+            # Preserve the original timestamp when market_data_trades already
+            # holds a newer entry ID and cannot accept legacy_id.
+            trade_data["event_time_ms"] = str(parsed_id[0])
+            await self.redis.xadd(
+                trade_stream_key,
+                cast(dict[FieldT, EncodableT], trade_data),
+                id="*",
+                minid=min_trade_id,
+                approximate=True,
+            )
+        return True
+
     async def _migrate_legacy_trades(
         self,
         stock_id: UUID,
@@ -621,6 +875,11 @@ class MarketDataAnalytics:
         """
         if stock_id in self._migrated_legacy_stocks:
             return True
+
+        if fence_key is not None and fence_token is not None:
+            current_fence = await self._get_current_fence(fence_key)
+            if current_fence > fence_token:
+                return False
 
         stream_key = self._get_stream_key(stock_id)
         min_trade_ms = max(0, int((now - self._trade_retention).timestamp() * 1000))
@@ -651,43 +910,15 @@ class MarketDataAnalytics:
 
         legacy_trades.sort(key=lambda item: item[1])
         trade_stream_key = self._get_trade_stream_key(stock_id)
-        latest_trade = await self.redis.xrevrange(
-            trade_stream_key, max="+", min="-", count=1
-        )
-        latest_trade_parsed: tuple[int, int] | None = None
-        latest_trade_seq: int | None = None
-        existing_legacy_ids: set[str] = set()
-        if latest_trade:
-            latest_trade_parsed = self._parse_stream_id(latest_trade[0][0])
-            has_latest_seq, raw_latest_seq = self._read_stream_field(
-                latest_trade[0][1], "sequence_number"
-            )
-            if has_latest_seq and raw_latest_seq != "":
-                latest_trade_seq = int(raw_latest_seq)
-            existing_trade_entries = await self.redis.xrange(
-                trade_stream_key, min=min_trade_id, max="+"
-            )
-            for _, trade_fields in existing_trade_entries:
-                has_src, src_id = self._read_stream_field(
-                    trade_fields, "legacy_source_id"
-                )
-                if has_src and src_id != "":
-                    existing_legacy_ids.add(src_id)
 
         for legacy_id, parsed_id, fields, trade_notional, trade_volume in legacy_trades:
-            if legacy_id in existing_legacy_ids:
-                continue
-            if fence_key is not None and fence_token is not None:
-                current_fence = await self._get_current_fence(fence_key)
-                if current_fence > fence_token:
-                    return False
             _, ts_raw = self._read_stream_field(fields, "timestamp")
             _, last_price_raw = self._read_stream_field(fields, "last_trade_price")
             _, last_qty_raw = self._read_stream_field(fields, "last_trade_quantity")
             has_seq, seq_raw = self._read_stream_field(fields, "sequence_number")
             legacy_seq = int(seq_raw) if has_seq and seq_raw != "" else None
 
-            trade_data: dict[str, Any] = {
+            base_fields: dict[str, str] = {
                 "timestamp": ts_raw
                 if ts_raw != ""
                 else datetime.fromtimestamp(parsed_id[0] / 1000, tz=UTC).isoformat(),
@@ -697,46 +928,18 @@ class MarketDataAnalytics:
                 "last_trade_quantity": last_qty_raw,
                 "legacy_source_id": legacy_id,
             }
-            if latest_trade_parsed is None or latest_trade_parsed < parsed_id:
-                effective_seq = legacy_seq
-                if latest_trade_seq is not None and (
-                    effective_seq is None or effective_seq < latest_trade_seq
-                ):
-                    effective_seq = latest_trade_seq
-                if effective_seq is not None:
-                    trade_data["sequence_number"] = str(effective_seq)
-                    latest_trade_seq = effective_seq
-                await self.redis.xadd(
-                    trade_stream_key,
-                    cast(dict[FieldT, EncodableT], trade_data),
-                    id=legacy_id,
-                    minid=min_trade_id,
-                    approximate=True,
-                )
-                latest_trade_parsed = parsed_id
-            else:
-                # Preserve the original timestamp when market_data_trades
-                # already holds a newer entry ID and cannot accept legacy_id.
-                trade_data["event_time_ms"] = str(parsed_id[0])
-                effective_seq = latest_trade_seq
-                if legacy_seq is not None and (
-                    effective_seq is None or legacy_seq > effective_seq
-                ):
-                    effective_seq = legacy_seq
-                if effective_seq is not None:
-                    trade_data["sequence_number"] = str(effective_seq)
-                    latest_trade_seq = effective_seq
-                added_id = await self.redis.xadd(
-                    trade_stream_key,
-                    cast(dict[FieldT, EncodableT], trade_data),
-                    id="*",
-                    minid=min_trade_id,
-                    approximate=True,
-                )
-                if added_id is not None:
-                    added_parsed = self._parse_stream_id(added_id)
-                    latest_trade_parsed = max(latest_trade_parsed, added_parsed)
-            existing_legacy_ids.add(legacy_id)
+            migrated = await self._migrate_legacy_trade_entry(
+                trade_stream_key=trade_stream_key,
+                min_trade_id=min_trade_id,
+                legacy_id=legacy_id,
+                parsed_id=parsed_id,
+                base_fields=base_fields,
+                legacy_seq=legacy_seq,
+                fence_key=fence_key,
+                fence_token=fence_token,
+            )
+            if not migrated:
+                return False
 
         self._migrated_legacy_stocks.add(stock_id)
         return True

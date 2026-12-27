@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import os
 import time
@@ -142,23 +143,59 @@ class OrderConsumer:
         self._active_work_idle: asyncio.Event = asyncio.Event()
         self._active_work_idle.set()
         self._active_work_task: asyncio.Task[Any] | None = None
+        self._active_commit_task: asyncio.Task[Any] | None = None
+        self._revoked_commit_tasks: set[asyncio.Task[Any]] = set()
 
     def _get_group_fence_key(self) -> str:
         """Return the fallback group-level Redis fencing key."""
         return f"matcher:fence:group:{self.group_id}"
 
-    def _get_coordinator_generation(self) -> int | None:
-        """Return Kafka's cluster-monotonic coordinator generation if set."""
+    def _inspect_coordinator_generation(self) -> tuple[bool, int | None]:
+        """Inspect Kafka's coordinator generation attribute if present.
+
+        Returns:
+            A ``(has_generation_attr, positive_generation)`` pair. When a
+            coordinator exposes ``generation`` or ``generation_id`` with a
+            non-positive or non-integer value (e.g. ``-1`` after
+            ``reset_generation()``), returns ``(True, None)`` so callers fail
+            closed instead of falling back to Redis ``INCR``.
+        """
         if self.consumer is None:
-            return None
+            return False, None
         coordinator = getattr(self.consumer, "_coordinator", None)
         if coordinator is None:
-            return None
+            return False, None
         for attr in ("generation", "generation_id"):
-            value = getattr(coordinator, attr, None)
-            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                return value
-        return None
+            if hasattr(coordinator, attr):
+                value = getattr(coordinator, attr)
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                    return True, value
+                return True, None
+        return False, None
+
+    def _is_coordinator_rejoin_pending(self) -> bool:
+        """Return True if Kafka's coordinator reports a pending group rejoin."""
+        if self.consumer is None:
+            return False
+        coordinator = getattr(self.consumer, "_coordinator", None)
+        if coordinator is None:
+            return False
+        rejoin_pending = getattr(coordinator, "rejoin_needed_or_pending", None)
+        if callable(rejoin_pending) and bool(rejoin_pending()):
+            return True
+        need_rejoin = getattr(coordinator, "need_rejoin", None)
+        if callable(need_rejoin):
+            subscription_state = getattr(
+                self.consumer, "_subscription", None
+            ) or getattr(coordinator, "_subscription", None)
+            active_sub = (
+                getattr(subscription_state, "subscription", None)
+                if subscription_state is not None
+                else None
+            )
+            if active_sub is not None and bool(need_rejoin(active_sub)):
+                return True
+        return False
 
     def _set_engine_ownership_epoch(self, epoch: int | None) -> None:
         """Propagate the active fencing epoch to the matching engine."""
@@ -175,9 +212,10 @@ class OrderConsumer:
         """Establish one fencing epoch for target_generation without lazy INCR.
 
         Prefers Kafka's cluster-monotonic coordinator generation directly when
-        available. Falls back to acquiring a group-level Redis token strictly
-        once per new local assignment generation for test doubles without a
-        coordinator.
+        available. Fails closed when a coordinator exposes an invalidated
+        generation (``<= 0``) without falling back to Redis ``INCR``. Only uses
+        the group-level Redis fallback strictly once per local assignment
+        generation for test doubles without an attached coordinator.
 
         Args:
             target_generation: Local rebalance generation that must remain
@@ -188,8 +226,10 @@ class OrderConsumer:
         """
         if not self._is_generation_active(target_generation):
             return None
-        coord_generation = self._get_coordinator_generation()
-        if coord_generation is not None:
+        has_coord_generation, coord_generation = self._inspect_coordinator_generation()
+        if has_coord_generation:
+            if coord_generation is None:
+                return None
             self._epoch_generation = target_generation
             self._set_engine_ownership_epoch(coord_generation)
             return coord_generation
@@ -211,11 +251,84 @@ class OrderConsumer:
         self._epoch_generation = -1
         self._set_engine_ownership_epoch(None)
 
+    def _cancel_active_commit(self) -> None:
+        """Cancel any in-flight Kafka offset commit task on revocation."""
+        commit_task = self._active_commit_task
+        if commit_task is not None and not commit_task.done():
+            self._revoked_commit_tasks.add(commit_task)
+            commit_task.cancel()
+
+    async def _commit_in_generation(
+        self,
+        target_generation: int,
+        offsets: dict[TopicPartition, int] | None = None,
+    ) -> bool:
+        """Commit Kafka offsets only while target_generation remains active.
+
+        Tracks the in-flight commit inside ``_active_work_idle`` and
+        ``_active_commit_task`` so partition revocation cancels and drains any
+        retriable commit backoff before Kafka joins a newer generation.
+
+        Args:
+            target_generation: Local rebalance generation that must remain
+                active before and after committing.
+            offsets: Optional explicit partition-to-offset mapping. When None,
+                commits the consumer's current consumed offsets.
+
+        Returns:
+            True if the commit completed while ``target_generation`` remained
+            active, or False if ownership was lost or the commit was cancelled
+            by local partition revocation.
+        """
+        if self.consumer is None or not self._is_generation_active(target_generation):
+            return False
+
+        current_task = asyncio.current_task()
+        owns_active_work = (
+            self._active_work_idle.is_set()
+            or self._active_work_task is not current_task
+        )
+        if owns_active_work:
+            self._active_work_idle.clear()
+            self._active_work_task = current_task
+
+        commit_coro = (
+            self.consumer.commit(offsets)
+            if offsets is not None
+            else self.consumer.commit()
+        )
+        commit_task: asyncio.Task[Any] = asyncio.create_task(commit_coro)
+        self._active_commit_task = commit_task
+        try:
+            await commit_task
+        except asyncio.CancelledError:
+            revoked = commit_task in self._revoked_commit_tasks
+            if not commit_task.done():
+                commit_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await commit_task
+            outer_cancelled = current_task is not None and current_task.cancelling() > 0
+            if revoked and not outer_cancelled:
+                return False
+            raise
+        finally:
+            self._revoked_commit_tasks.discard(commit_task)
+            if self._active_commit_task is commit_task:
+                self._active_commit_task = None
+            if owns_active_work:
+                self._active_work_task = None
+                self._active_work_idle.set()
+
+        return self._is_generation_active(target_generation)
+
     async def _drain_active_work(self) -> None:
         """Wait briefly for in-flight cache sync or live message work to end."""
         if self._active_work_idle.is_set():
             return
-        if self._active_work_task is asyncio.current_task():
+        if asyncio.current_task() in (
+            self._active_work_task,
+            self._active_commit_task,
+        ):
             return
         try:
             await asyncio.wait_for(
@@ -240,13 +353,25 @@ class OrderConsumer:
 
     def _is_assignment_ready(self) -> bool:
         """Return True when partition assignment completed and is not revoking."""
-        return self._assignment_ready and not self._is_reassignment_in_progress()
+        if not self._assignment_ready or self._is_reassignment_in_progress():
+            return False
+        has_coord_generation, coord_generation = self._inspect_coordinator_generation()
+        if has_coord_generation and coord_generation is None:
+            return False
+        return not self._is_coordinator_rejoin_pending()
 
     def _is_generation_active(self, expected_generation: int) -> bool:
         """Return True when expected_generation is current and assigned."""
-        return (
-            self._rebalance_generation == expected_generation
-            and self._is_assignment_ready()
+        if (
+            self._rebalance_generation != expected_generation
+            or not self._is_assignment_ready()
+        ):
+            return False
+        has_coord_generation, coord_generation = self._inspect_coordinator_generation()
+        return not (
+            has_coord_generation
+            and self._ownership_epoch is not None
+            and coord_generation != self._ownership_epoch
         )
 
     def _handle_partitions_revoked(self, revoked: Any) -> None:
@@ -256,6 +381,7 @@ class OrderConsumer:
         self._rebalance_generation += 1
         self._epoch_generation = -1
         self._set_engine_ownership_epoch(None)
+        self._cancel_active_commit()
         if revoked:
             revoked_sorted = sorted(revoked, key=lambda tp: (tp.topic, tp.partition))
             logger.info(
@@ -799,17 +925,12 @@ class OrderConsumer:
                         "history as live traffic."
                     )
                 if hasattr(self.consumer, "commit"):
-                    if not self._is_generation_active(target_generation):
-                        logger.info(
-                            "Kafka rebalance detected before baseline offset commit "
-                            f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
-                            "restarting replay."
-                        )
-                        self._reset_engine_state()
-                        continue
                     baseline_offsets = dict.fromkeys(missing_committed_partitions, 0)
-                    await self.consumer.commit(baseline_offsets)
-                    if not self._is_generation_active(target_generation):
+                    committed = await self._commit_in_generation(
+                        target_generation,
+                        baseline_offsets,
+                    )
+                    if not committed:
                         logger.info(
                             "Kafka rebalance detected during baseline offset commit "
                             f"(attempt {attempt}/{MAX_REPLAY_REBALANCE_ATTEMPTS}); "
@@ -1050,33 +1171,39 @@ class OrderConsumer:
                     self._is_generation_active(expected_generation)
                 )
                 fenced_during_rebalance = False
+                committed = False
                 self._active_work_idle.clear()
                 self._active_work_task = asyncio.current_task()
                 try:
-                    await self._process_message(
-                        message,
-                        should_continue=should_continue,
-                    )
-                except FencedWriteError:
-                    if not self._is_generation_active(captured_generation):
-                        fenced_during_rebalance = True
-                    else:
-                        raise
+                    try:
+                        await self._process_message(
+                            message,
+                            should_continue=should_continue,
+                        )
+                    except FencedWriteError:
+                        if not self._is_generation_active(captured_generation):
+                            fenced_during_rebalance = True
+                        else:
+                            raise
+
+                    if not fenced_during_rebalance and self._is_generation_active(
+                        captured_generation
+                    ):
+                        # Commit only after _process_message returns while
+                        # ownership remains valid. Keep _active_work_idle
+                        # cleared until commit completes or is cancelled by
+                        # revocation so retries cannot cross generations.
+                        committed = await self._commit_in_generation(
+                            captured_generation
+                        )
                 finally:
                     self._active_work_task = None
                     self._active_work_idle.set()
 
-                if fenced_during_rebalance or not self._is_generation_active(
-                    captured_generation
-                ):
+                if fenced_during_rebalance or not committed:
                     self._reset_engine_state()
                     await self._replay_committed_orders()
                     continue
-
-                # Commit only after _process_message returns while ownership
-                # remains valid. Unexpected exceptions skip this and bubble up,
-                # so the message is reprocessed after the consumer restarts.
-                await self.consumer.commit()
         except Exception as e:
             logger.error(f"Error consuming messages: {e!s}")
             raise
