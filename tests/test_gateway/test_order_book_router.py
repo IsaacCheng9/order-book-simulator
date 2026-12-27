@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 
 from order_book_simulator.common.events import validate_numeric_20_8
-from order_book_simulator.common.models import OrderSide, OrderType
+from order_book_simulator.common.models import OrderSide, OrderType, TimeInForce
 from order_book_simulator.database.db_models import Stock as DbStock
 from order_book_simulator.gateway import validation as validation_module
 from order_book_simulator.gateway.app_state import CachedStock, app_state
@@ -317,3 +317,54 @@ def test_app_state_caches_detached_copy_of_orm_stock():
     assert cached.ticker == "MSFT"
     assert cached.price_precision == 4
     assert app_state.get_cached_stock("msft") == cached
+
+
+def test_create_order_defaults_and_forwards_time_in_force(test_client, monkeypatch):
+    """Default time_in_force to GTC, forward valid TIFs, and reject invalid ones."""
+    stock = SimpleNamespace(
+        id=uuid4(),
+        ticker="AAPL",
+        min_order_size=Decimal(1),
+        max_order_size=Decimal(1000),
+        price_precision=2,
+    )
+    producer = AsyncMock()
+    monkeypatch.setattr(app_state, "producer", producer)
+
+    async def mock_get_stock(ticker, db):
+        del ticker, db
+        return stock
+
+    monkeypatch.setattr(validation_module, "get_stock_by_ticker", mock_get_stock)
+
+    base_payload = {
+        "user_id": str(uuid4()),
+        "ticker": "AAPL",
+        "type": OrderType.LIMIT.value,
+        "side": OrderSide.BUY.value,
+        "price": "100.00",
+        "quantity": "10",
+    }
+
+    # Omitted time_in_force defaults to GTC.
+    resp_default = test_client.post("/v1/order-book", json=base_payload)
+    assert resp_default.status_code == 200
+    assert resp_default.json()["time_in_force"] == TimeInForce.GTC.value
+    assert producer.send_order.call_args.args[0]["time_in_force"] is TimeInForce.GTC
+
+    # Explicit IOC / FOK / DAY are forwarded cleanly.
+    for tif in (TimeInForce.DAY, TimeInForce.IOC, TimeInForce.FOK):
+        resp = test_client.post(
+            "/v1/order-book",
+            json={**base_payload, "time_in_force": tif.value},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["time_in_force"] == tif.value
+        assert producer.send_order.call_args.args[0]["time_in_force"] is tif
+
+    # Unknown time_in_force fails Pydantic validation with 422.
+    bad_resp = test_client.post(
+        "/v1/order-book",
+        json={**base_payload, "time_in_force": "GTD"},
+    )
+    assert bad_resp.status_code == 422

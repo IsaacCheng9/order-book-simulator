@@ -22,6 +22,8 @@ from order_book_simulator.common.events import (
     MAX_CLIENT_ORDER_ID_LENGTH,
     MAX_TICKER_LENGTH,
     MAX_TIME_IN_FORCE_LENGTH,
+    validate_order_event,
+    validate_order_schema_version,
     validate_schema_version,
 )
 from order_book_simulator.common.models import OrderSide, OrderType
@@ -252,7 +254,7 @@ class OrderConsumer:
         Returns:
             The parsed gateway timestamp used for latency logging.
         """
-        validate_schema_version(order_data)
+        validate_order_schema_version(order_data)
         self._validate_uuid(self._require_string(order_data, "id"), "id")
         self._validate_uuid(self._require_string(order_data, "stock_id"), "stock_id")
         self._require_ticker(order_data)
@@ -290,7 +292,9 @@ class OrderConsumer:
             raise KeyError("price")
         if order_data["price"] is not None:
             self._validate_decimal(order_data["price"], "price")
-        return self._parse_gateway_time(order_data)
+        gateway_time = self._parse_gateway_time(order_data)
+        validate_order_event(order_data)
+        return gateway_time
 
     def _validate_cancel_message(self, order_data: dict[str, Any]) -> None:
         """Validate a cancellation message before handing it to the engine.

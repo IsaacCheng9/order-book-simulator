@@ -9,7 +9,10 @@ import orjson
 from aiokafka import AIOKafkaProducer
 
 from order_book_simulator.common.cache import order_book_cache
-from order_book_simulator.common.events import EVENT_SCHEMA_VERSION
+from order_book_simulator.common.events import (
+    LEGACY_ORDER_EVENT_SCHEMA_VERSION,
+    MARKET_DATA_EVENT_SCHEMA_VERSION,
+)
 from order_book_simulator.common.models import Delta
 from order_book_simulator.market_data.analytics import MarketDataAnalytics
 from order_book_simulator.matching.order_book import OrderBook
@@ -51,7 +54,7 @@ def _build_market_data_payloads(
         max_message_bytes when individual records fit the budget.
     """
     header = {
-        "schema_version": EVENT_SCHEMA_VERSION,
+        "schema_version": MARKET_DATA_EVENT_SCHEMA_VERSION,
         "stock_id": str(stock_id),
         "ticker": ticker,
         "timestamp": timestamp,
@@ -431,11 +434,19 @@ class MatchingEngine:
             return
 
         # Derive deterministic processing time from the source record when
-        # available so startup replay reproduces identical timestamps.
+        # available so startup replay reproduces identical timestamps. Default
+        # omitted schema_version to v1 so legacy Kafka history replays as GTC.
         event_time = self._parse_event_time(
             order_message.get("gateway_received_at") or order_message.get("created_at")
         )
-        order_payload = {**order_message, "created_at": event_time}
+        schema_version = order_message.get("schema_version")
+        if schema_version is None:
+            schema_version = LEGACY_ORDER_EVENT_SCHEMA_VERSION
+        order_payload = {
+            **order_message,
+            "schema_version": schema_version,
+            "created_at": event_time,
+        }
         trades = order_book.add_order(order_payload)
 
         if not publish:

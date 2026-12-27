@@ -7,7 +7,9 @@ from uuid import UUID, uuid5
 from sortedcontainers import SortedDict
 
 from order_book_simulator.common.events import (
+    LEGACY_ORDER_EVENT_SCHEMA_VERSION,
     MAX_NUMERIC_20_8_VALUE,
+    ORDER_EVENT_SCHEMA_VERSION,
     EventValidationError,
     validate_notional_20_8,
     validate_numeric_20_8,
@@ -22,6 +24,7 @@ from order_book_simulator.common.models import (
     OrderStatus,
     OrderType,
     PriceLevel,
+    TimeInForce,
 )
 from order_book_simulator.matching.delta_buffer import DeltaBuffer
 
@@ -334,6 +337,93 @@ class OrderBook:
 
         return trades
 
+    def _can_fill_completely(
+        self,
+        opposing_levels: SortedDict[Decimal, PriceLevel],
+        is_buy: bool,
+        limit_price: Decimal | None,
+        target_quantity: Decimal,
+    ) -> bool:
+        """Check whether opposite-side liquidity can satisfy target_quantity.
+
+        For market orders (limit_price is None), uses the incrementally
+        maintained total opposite depth in O(1). For limit orders, scans
+        eligible price levels in price priority order without mutating state
+        and exits early once available quantity reaches target_quantity.
+
+        Args:
+            opposing_levels: Opposite-side price levels sorted by priority.
+            is_buy: True if the incoming order is a buy order.
+            limit_price: Limit price bound, or None for market orders.
+            target_quantity: Total quantity required for a full fill.
+
+        Returns:
+            True if the full target_quantity can be filled immediately.
+        """
+        if limit_price is None:
+            available = self.total_ask_depth if is_buy else self.total_bid_depth
+            return available >= target_quantity
+
+        available = Decimal(0)
+        for price, level in opposing_levels.items():
+            if is_buy and price > limit_price:
+                break
+            if not is_buy and price < limit_price:
+                break
+            available += level.quantity
+            if available >= target_quantity:
+                return True
+        return False
+
+    @staticmethod
+    def _resolve_time_in_force(
+        raw_tif: Any,
+        schema_version: Any,
+    ) -> tuple[TimeInForce, str | None]:
+        """Resolve effective execution TimeInForce and stored metadata value.
+
+        Legacy v1 events (schema_version == 1) always execute as GTC so
+        replaying committed pre-v2 journals produces bit-identical state while
+        preserving any stored time_in_force metadata string. Schema v2 events
+        require a valid TimeInForce value and enforce it during matching.
+        Direct calls omitting schema_version default None to GTC and enforce
+        explicit TimeInForce values when supplied.
+
+        Args:
+            raw_tif: Raw time_in_force field from the order dict.
+            schema_version: Optional integer schema version from the order.
+
+        Returns:
+            Tuple of ``(effective_tif, stored_tif)``.
+
+        Raises:
+            OrderRejectionError: If schema_version requires or received an
+                invalid TimeInForce value.
+        """
+        if schema_version == LEGACY_ORDER_EVENT_SCHEMA_VERSION:
+            stored = raw_tif.value if isinstance(raw_tif, TimeInForce) else raw_tif
+            return TimeInForce.GTC, stored
+
+        if isinstance(raw_tif, TimeInForce):
+            return raw_tif, raw_tif.value
+
+        if raw_tif is None:
+            if schema_version == ORDER_EVENT_SCHEMA_VERSION:
+                raise OrderRejectionError(
+                    "time_in_force is required for schema_version 2 orders."
+                )
+            return TimeInForce.GTC, None
+
+        if not isinstance(raw_tif, str):
+            raise OrderRejectionError(f"Unsupported time_in_force value: {raw_tif!r}.")
+        try:
+            parsed_tif = TimeInForce(raw_tif)
+        except ValueError as exc:
+            raise OrderRejectionError(
+                f"Unsupported time_in_force value: {raw_tif!r}."
+            ) from exc
+        return parsed_tif, parsed_tif.value
+
     def _validate_order(
         self,
         order_type: OrderType,
@@ -402,6 +492,10 @@ class OrderBook:
         price = Decimal(str(order["price"])) if order.get("price") is not None else None
         quantity = Decimal(str(order["quantity"]))
         self._validate_order(order_type, quantity, price)
+        effective_tif, stored_tif = self._resolve_time_in_force(
+            order.get("time_in_force"),
+            order.get("schema_version"),
+        )
         self._last_deltas = []
         self._last_order_updates = []
 
@@ -409,9 +503,14 @@ class OrderBook:
         if order_id in self.processed_order_ids:
             return []
 
+        can_rest = order_type == OrderType.LIMIT and effective_tif in (
+            TimeInForce.GTC,
+            TimeInForce.DAY,
+        )
+
         # Guard aggregated price-level quantity against NUMERIC(20, 8) overflow
-        # before mutating book state.
-        if order_type == OrderType.LIMIT and price is not None:
+        # before mutating book state for orders that may rest.
+        if can_rest and price is not None:
             same_side_levels = self.bid_levels if is_buy else self.ask_levels
             existing_level = same_side_levels.get(price)
             if (
@@ -429,7 +528,6 @@ class OrderBook:
             if raw_user_id is not None
             else DEFAULT_ORDER_USER_ID
         )
-        time_in_force = order.get("time_in_force")
         client_order_id = order.get("client_order_id")
 
         raw_created_at = order.get("created_at")
@@ -460,20 +558,32 @@ class OrderBook:
             original_quantity=quantity,
             filled_quantity=Decimal(0),
             user_id=user_id,
-            time_in_force=time_in_force,
+            time_in_force=stored_tif,
             client_order_id=client_order_id,
             created_at=created_at,
         )
 
         # Match against the opposite side of the book.
         opposing_orders = self.ask_levels if is_buy else self.bid_levels
+        if effective_tif == TimeInForce.FOK and not self._can_fill_completely(
+            opposing_orders, is_buy, price, quantity
+        ):
+            # FOK cannot fill completely: leave book state completely untouched.
+            self.processed_order_ids.record_terminal(incoming_order.id)
+            self._last_order_updates.append(
+                self._serialize_order_update(
+                    incoming_order, OrderStatus.CANCELLED, created_at
+                )
+            )
+            return []
+
         fills: list[FilledOrder] = self._match_orders(
             incoming_order, opposing_orders, is_buy, event_timestamp, created_at
         )
 
-        # If it's a limit order and there's remaining quantity, add it to the
-        # book.
-        if order_type == OrderType.LIMIT and incoming_order.quantity > 0:
+        # If the order may rest (GTC/DAY limit) and has remaining quantity,
+        # add it to the book. IOC, FOK, and MARKET orders never rest.
+        if can_rest and incoming_order.quantity > 0:
             if price is None:
                 raise OrderRejectionError("Limit orders must have a price.")
 
@@ -500,14 +610,14 @@ class OrderBook:
                 timestamp=event_timestamp,
             )
         else:
-            # Order completed or never rested (market order): track in the
+            # Order completed or never rested (MARKET/IOC/FOK): track in the
             # bounded recent-ID window for duplicate suppression.
             self.processed_order_ids.record_terminal(incoming_order.id)
 
         if incoming_order.quantity == Decimal(0):
             incoming_status = OrderStatus.FILLED
-        elif order_type == OrderType.MARKET:
-            # Unfilled market remainder does not rest on the book.
+        elif not can_rest:
+            # Unfilled MARKET, IOC, or FOK remainder does not rest on the book.
             incoming_status = OrderStatus.CANCELLED
         elif incoming_order.filled_quantity > Decimal(0):
             incoming_status = OrderStatus.PARTIALLY_FILLED

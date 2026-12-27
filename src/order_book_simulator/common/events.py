@@ -5,9 +5,21 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import Any
 from uuid import UUID
 
-from order_book_simulator.common.models import OrderSide, OrderStatus, OrderType
+from order_book_simulator.common.models import (
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    TimeInForce,
+)
 
-EVENT_SCHEMA_VERSION = 1
+MARKET_DATA_EVENT_SCHEMA_VERSION = 1
+LEGACY_ORDER_EVENT_SCHEMA_VERSION = 1
+ORDER_EVENT_SCHEMA_VERSION = 2
+SUPPORTED_ORDER_EVENT_SCHEMA_VERSIONS = frozenset(
+    {LEGACY_ORDER_EVENT_SCHEMA_VERSION, ORDER_EVENT_SCHEMA_VERSION}
+)
+# Backward-compatible alias for v1 market-data and cancel event schemas.
+EVENT_SCHEMA_VERSION = MARKET_DATA_EVENT_SCHEMA_VERSION
 DEFAULT_USER_ID = UUID("00000000-0000-0000-0000-000000000000")
 # Inclusive upper bound matching PostgreSQL NUMERIC(20, 8) without rounding to 10^12.
 MAX_NUMERIC_20_8_VALUE = Decimal("999999999999.99999999")
@@ -37,15 +49,133 @@ def validate_schema_version(payload: dict[str, Any]) -> int:
     """
     raw_version = payload.get("schema_version")
     if raw_version is None:
-        return EVENT_SCHEMA_VERSION
+        return MARKET_DATA_EVENT_SCHEMA_VERSION
     if isinstance(raw_version, bool) or not isinstance(raw_version, int):
         raise EventValidationError("schema_version must be an integer.")
-    if raw_version != EVENT_SCHEMA_VERSION:
+    if raw_version != MARKET_DATA_EVENT_SCHEMA_VERSION:
         raise EventValidationError(
             f"Unsupported schema_version: {raw_version!r} "
-            f"(expected {EVENT_SCHEMA_VERSION})."
+            f"(expected {MARKET_DATA_EVENT_SCHEMA_VERSION})."
         )
     return raw_version
+
+
+def validate_order_schema_version(payload: dict[str, Any]) -> int:
+    """Validate optional order event schema_version (v1 legacy or v2).
+
+    Args:
+        payload: Decoded order Kafka event dictionary.
+
+    Returns:
+        The validated integer order schema version (1 or 2).
+
+    Raises:
+        EventValidationError: If schema_version is non-integer or unsupported.
+    """
+    raw_version = payload.get("schema_version")
+    if raw_version is None:
+        return LEGACY_ORDER_EVENT_SCHEMA_VERSION
+    if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+        raise EventValidationError("schema_version must be an integer.")
+    if raw_version not in SUPPORTED_ORDER_EVENT_SCHEMA_VERSIONS:
+        supported = sorted(SUPPORTED_ORDER_EVENT_SCHEMA_VERSIONS)
+        raise EventValidationError(
+            f"Unsupported order schema_version: {raw_version!r} (expected {supported})."
+        )
+    return raw_version
+
+
+def _validate_parseable_decimal(value: Any, field: str) -> Decimal:
+    """Validate that a value is non-null and parseable as a Decimal."""
+    if value is None or isinstance(value, bool):
+        raise EventValidationError(f"{field} must be a numeric value.")
+    if not isinstance(value, (str, int, float, Decimal)):
+        raise EventValidationError(f"{field} must be a numeric value.")
+    try:
+        return value if isinstance(value, Decimal) else Decimal(str(value))
+    except InvalidOperation as exc:
+        raise EventValidationError(f"{field} must be a valid decimal.") from exc
+
+
+def validate_order_event(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate an order Kafka event across v1 legacy and v2 TIF schemas.
+
+    Accepts schema_version 1 (or omitted) for legacy committed journals,
+    allowing optional legacy time_in_force values while the matching engine
+    coerces v1 execution to GTC for bit-identical replay. For schema_version 2,
+    time_in_force must be a valid TimeInForce member (GTC, DAY, IOC, or FOK).
+
+    Envelope validation checks structure and parseable types only; matching
+    domain bounds (positive quantity/price, supported order types, and
+    NUMERIC(20, 8) limits) are enforced by the matching engine so rejected
+    orders can be recorded deterministically.
+
+    Args:
+        payload: Decoded JSON object from the orders Kafka topic.
+
+    Returns:
+        The validated order event dictionary.
+
+    Raises:
+        EventValidationError: If the order envelope violates the schema.
+    """
+    schema_version = validate_order_schema_version(payload)
+    _parse_uuid(payload.get("id"), "id")
+    _parse_uuid(payload.get("stock_id"), "stock_id")
+    _require_non_empty_str(payload, "ticker", max_length=MAX_TICKER_LENGTH)
+
+    raw_user_id = payload.get("user_id")
+    if raw_user_id is not None:
+        _parse_uuid(raw_user_id, "user_id")
+
+    if schema_version == ORDER_EVENT_SCHEMA_VERSION:
+        raw_tif = payload.get("time_in_force")
+        if isinstance(raw_tif, TimeInForce):
+            pass
+        elif isinstance(raw_tif, str):
+            if "\x00" in raw_tif:
+                raise EventValidationError("time_in_force must not contain NUL bytes.")
+            try:
+                TimeInForce(raw_tif)
+            except ValueError as exc:
+                raise EventValidationError(
+                    f"time_in_force must be a valid TimeInForce value: {raw_tif!r}."
+                ) from exc
+        else:
+            raise EventValidationError(
+                "time_in_force is required and must be a valid TimeInForce "
+                "value for schema_version 2."
+            )
+    else:
+        _validate_optional_str(
+            payload, "time_in_force", max_length=MAX_TIME_IN_FORCE_LENGTH
+        )
+
+    _validate_optional_str(
+        payload, "client_order_id", max_length=MAX_CLIENT_ORDER_ID_LENGTH
+    )
+
+    try:
+        OrderSide(_require_non_empty_str(payload, "side"))
+    except ValueError as exc:
+        raise EventValidationError("side is not a valid OrderSide.") from exc
+
+    try:
+        OrderType(_require_non_empty_str(payload, "order_type"))
+    except ValueError as exc:
+        raise EventValidationError("order_type is not a valid OrderType.") from exc
+
+    if "quantity" not in payload:
+        raise EventValidationError("Missing required field: quantity.")
+    _validate_parseable_decimal(payload["quantity"], "quantity")
+
+    if "price" not in payload:
+        raise EventValidationError("Missing required field: price.")
+    if payload["price"] is not None:
+        _validate_parseable_decimal(payload["price"], "price")
+
+    _parse_iso_timestamp(payload.get("gateway_received_at"), "gateway_received_at")
+    return payload
 
 
 def _require_non_empty_str(

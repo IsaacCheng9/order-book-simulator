@@ -10,6 +10,7 @@ import pytest
 from order_book_simulator.common.cache import order_book_cache
 from order_book_simulator.common.events import (
     EVENT_SCHEMA_VERSION,
+    ORDER_EVENT_SCHEMA_VERSION,
     validate_market_data_event,
 )
 from order_book_simulator.common.models import (
@@ -61,7 +62,7 @@ async def test_gateway_producer_publishes_versioned_order_and_cancel_metadata():
     await producer.cancel_order(order_id, stock_id, "AAPL")
 
     order_payload = orjson.loads(mock_kafka.send_and_wait.call_args_list[0].args[1])
-    assert order_payload["schema_version"] == EVENT_SCHEMA_VERSION
+    assert order_payload["schema_version"] == ORDER_EVENT_SCHEMA_VERSION
     assert order_payload["user_id"] == str(user_id)
     assert order_payload["time_in_force"] == "GTC"
     assert order_payload["client_order_id"] == "client-ref-42"
@@ -282,7 +283,10 @@ async def test_restart_replay_preserves_order_metadata_for_post_restart_events(
 @pytest.mark.parametrize(
     "bad_fields",
     [
+        {"schema_version": 3},
         {"schema_version": 2},
+        {"schema_version": 2, "time_in_force": None},
+        {"schema_version": 2, "time_in_force": "BOGUS"},
         {"user_id": "not-a-uuid"},
         {"ticker": "A" * 21},
         {"ticker": "AA\x00PL"},

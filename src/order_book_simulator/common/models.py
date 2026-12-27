@@ -29,6 +29,19 @@ class OrderStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
+class TimeInForce(str, Enum):
+    """Order time-in-force policy enforced by the matching engine.
+
+    DAY is accepted for client compatibility and behaves identically to GTC
+    because the simulator runs continuously without a market-close expiry.
+    """
+
+    GTC = "GTC"
+    DAY = "DAY"
+    IOC = "IOC"
+    FOK = "FOK"
+
+
 class OrderRequest(BaseModel):
     user_id: UUID
     ticker: str
@@ -36,14 +49,14 @@ class OrderRequest(BaseModel):
     side: OrderSide
     price: Decimal | None = None
     quantity: Decimal
-    time_in_force: str | None = Field(default=None, max_length=20)
+    time_in_force: TimeInForce = TimeInForce.GTC
     client_order_id: str | None = Field(default=None, max_length=100)
 
-    @field_validator("ticker", "time_in_force", "client_order_id")
+    @field_validator("ticker", "time_in_force", "client_order_id", mode="before")
     @classmethod
-    def _reject_nul_bytes(cls, value: str | None) -> str | None:
+    def _reject_nul_bytes(cls, value: Any) -> Any:
         """Reject NUL bytes that Kafka consumers and PostgreSQL reject."""
-        if value is not None and "\x00" in value:
+        if isinstance(value, str) and "\x00" in value:
             raise ValueError("must not contain NUL bytes")
         return value
 
@@ -59,7 +72,7 @@ class OrderResponse(BaseModel):
     quantity: Decimal
     filled_quantity: Decimal
     total_fee: Decimal
-    time_in_force: str | None
+    time_in_force: TimeInForce | str | None
     client_order_id: str | None
     created_at: datetime
     updated_at: datetime
@@ -76,7 +89,7 @@ class OrderRecord(TypedDict):
     side: OrderSide
     price: Decimal | None
     quantity: Decimal
-    time_in_force: str | None
+    time_in_force: TimeInForce | str | None
     client_order_id: str | None
     status: OrderStatus
     filled_quantity: Decimal

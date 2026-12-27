@@ -10,8 +10,11 @@ from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaError
 from fastapi import HTTPException
 
-from order_book_simulator.common.events import EVENT_SCHEMA_VERSION
-from order_book_simulator.common.models import OrderRecord
+from order_book_simulator.common.events import (
+    EVENT_SCHEMA_VERSION,
+    ORDER_EVENT_SCHEMA_VERSION,
+)
+from order_book_simulator.common.models import OrderRecord, TimeInForce
 
 logger = logging.getLogger(__name__)
 
@@ -163,9 +166,17 @@ class OrderProducer:
                 detail="Order processing service is unavailable",
             )
 
+        raw_tif = order_record["time_in_force"]
+        if isinstance(raw_tif, TimeInForce):
+            tif_value = raw_tif.value
+        elif raw_tif is None:
+            tif_value = TimeInForce.GTC.value
+        else:
+            tif_value = TimeInForce(raw_tif).value
+
         # Convert types before serialising.
         kafka_record = {
-            "schema_version": EVENT_SCHEMA_VERSION,
+            "schema_version": ORDER_EVENT_SCHEMA_VERSION,
             "type": "order",
             "id": str(order_record["id"]),
             "user_id": (
@@ -183,7 +194,7 @@ class OrderProducer:
                 else None
             ),
             "quantity": str(order_record["quantity"]),
-            "time_in_force": order_record["time_in_force"],
+            "time_in_force": tif_value,
             "client_order_id": order_record["client_order_id"],
             "gateway_received_at": order_record["gateway_received_at"],
         }
