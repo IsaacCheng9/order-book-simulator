@@ -320,7 +320,7 @@ class OrderBookCache:
             return None, None
         if fence_token is None:
             raise ValueError("fence_token is required when fence_key is provided")
-        if fence_token <= 0:
+        if isinstance(fence_token, bool) or fence_token <= 0:
             raise ValueError("fence_token must be positive")
         resolved_key = fence_key or self.get_fence_key(stock_id)
         return resolved_key, fence_token

@@ -1024,6 +1024,14 @@ async def test_fenced_replace_and_store_reject_stale_tokens_on_mock_redis():
         await order_book_cache.replace_order_book_and_deltas(
             stock_id, stale_snapshot, [], 1, fence_key=fence_key, fence_token=0
         )
+    with pytest.raises(ValueError, match="fence_token must be positive"):
+        await order_book_cache.replace_order_book_and_deltas(
+            stock_id, stale_snapshot, [], 1, fence_key=fence_key, fence_token=True
+        )
+    with pytest.raises(ValueError, match="fence_token must be positive"):
+        await order_book_cache.replace_order_book_and_deltas(
+            stock_id, stale_snapshot, [], 1, fence_key=fence_key, fence_token=False
+        )
 
 
 @pytest.mark.asyncio
