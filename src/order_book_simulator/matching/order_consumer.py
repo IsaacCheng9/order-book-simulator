@@ -530,21 +530,29 @@ class OrderConsumer:
                 self.matching_engine.order_books.clear()
                 continue
 
+            for tp in partitions:
+                beginning_offset = beginning_offsets.get(tp, 0)
+                if beginning_offset > 0:
+                    committed_offset = committed_by_tp[tp]
+                    raise RuntimeError(
+                        "Cannot rebuild order books from truncated orders topic: "
+                        f"topic={tp.topic}, partition={tp.partition}, "
+                        f"beginning_offset={beginning_offset}, "
+                        f"committed_offset={committed_offset}"
+                    )
+
             missing_committed_partitions = [
                 tp for tp, offset in committed_by_tp.items() if offset is None
             ]
             if missing_committed_partitions:
                 has_cached_seqs = await self._has_cached_delta_sequences()
-                if (
-                    all(offset is None for offset in committed_by_tp.values())
-                    and has_cached_seqs
-                ):
+                if has_cached_seqs:
                     raise RuntimeError(
                         "OrderConsumer found no committed Kafka offsets while Redis "
                         "already holds delta_seq:* watermarks; refusing to reprocess "
                         "history as live traffic."
                     )
-                if not has_cached_seqs and hasattr(self.consumer, "commit"):
+                if hasattr(self.consumer, "commit"):
                     if self._rebalance_generation != target_generation:
                         logger.info(
                             "Kafka rebalance detected before baseline offset commit "
@@ -553,10 +561,7 @@ class OrderConsumer:
                         )
                         self.matching_engine.order_books.clear()
                         continue
-                    baseline_offsets = {
-                        tp: beginning_offsets.get(tp, 0)
-                        for tp in missing_committed_partitions
-                    }
+                    baseline_offsets = dict.fromkeys(missing_committed_partitions, 0)
                     await self.consumer.commit(baseline_offsets)
                     if self._rebalance_generation != target_generation:
                         logger.info(
@@ -570,16 +575,8 @@ class OrderConsumer:
             replay_targets: list[tuple[TopicPartition, int, int]] = []
             for tp in partitions:
                 committed_offset = committed_by_tp[tp]
-                beginning_offset = beginning_offsets.get(tp, 0)
                 if committed_offset is None or committed_offset == 0:
                     continue
-                if beginning_offset > 0:
-                    raise RuntimeError(
-                        "Cannot rebuild order books from truncated orders topic: "
-                        f"topic={tp.topic}, partition={tp.partition}, "
-                        f"beginning_offset={beginning_offset}, "
-                        f"committed_offset={committed_offset}"
-                    )
                 replay_targets.append((tp, 0, committed_offset))
 
             if not replay_targets:
@@ -656,7 +653,13 @@ class OrderConsumer:
                 self.matching_engine.order_books.clear()
                 continue
 
-            await self.matching_engine.sync_state_to_cache()
+            await self.matching_engine.sync_state_to_cache(
+                should_continue=(
+                    lambda expected_generation=target_generation: (
+                        self._rebalance_generation == expected_generation
+                    )
+                )
+            )
             if self._rebalance_generation != target_generation:
                 logger.info(
                     "Kafka rebalance detected during replay cache sync "

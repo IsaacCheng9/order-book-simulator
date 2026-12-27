@@ -5,7 +5,7 @@ from uuid import uuid4
 import pytest
 
 from order_book_simulator.common.models import OrderSide, OrderType
-from order_book_simulator.matching.order_book import OrderBook
+from order_book_simulator.matching.order_book import OrderBook, OrderRejectionError
 
 
 def create_order(
@@ -441,3 +441,36 @@ def test_bounded_processed_order_ids_zero_retains_only_active_orders() -> None:
     assert cancelled_sell["id"] not in book.processed_order_ids
     assert market_buy["id"] not in book.processed_order_ids
     assert len(book.processed_order_ids) == 1
+
+
+@pytest.mark.parametrize(
+    "field,raw_value",
+    [
+        ("price", "100.000000000"),
+        ("quantity", "10.000000000"),
+        ("price", "10." + "0" * 66_000),
+        ("quantity", "10." + "0" * 66_000),
+    ],
+)
+def test_order_book_rejects_over_padded_decimals_deterministically(
+    order_book: OrderBook,
+    field: str,
+    raw_value: str,
+) -> None:
+    """Reject over-padded decimals past 8 fractional places as OrderRejectionError."""
+    order: dict[str, object] = {
+        "id": uuid4(),
+        "price": "100.00",
+        "quantity": "10",
+        "side": OrderSide.BUY,
+        "order_type": OrderType.LIMIT,
+        "created_at": datetime.now(UTC),
+    }
+    order[field] = raw_value
+
+    with pytest.raises(OrderRejectionError, match="exponent out of range"):
+        order_book.add_order(order)
+
+    assert not order_book.bid_levels
+    assert not order_book.ask_levels
+    assert order_book.delta_buffer.current_sequence == 0

@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -85,7 +86,7 @@ def _build_market_data_payloads(
     for update in order_updates:
         item_size = len(orjson.dumps(update))
         sep = 1 if chunk_updates else 0
-        if chunk_updates and chunk_bytes + sep + item_size > max_message_bytes:
+        if chunk_updates and chunk_bytes + sep + item_size >= max_message_bytes:
             _flush_chunk()
             sep = 0
         chunk_updates.append(update)
@@ -96,7 +97,7 @@ def _build_market_data_payloads(
         sep = 1 if chunk_trades else 0
         if (
             chunk_updates or chunk_trades
-        ) and chunk_bytes + sep + item_size > max_message_bytes:
+        ) and chunk_bytes + sep + item_size >= max_message_bytes:
             _flush_chunk()
             sep = 0
         chunk_trades.append(trade)
@@ -234,7 +235,10 @@ class MatchingEngine:
             return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
         return datetime.now(UTC)
 
-    async def sync_state_to_cache(self) -> None:
+    async def sync_state_to_cache(
+        self,
+        should_continue: Callable[[], bool] | None = None,
+    ) -> None:
         """Sync rebuilt in-memory order books and delta buffers to Redis.
 
         Called after each committed-offset Kafka replay (on startup and after
@@ -242,8 +246,17 @@ class MatchingEngine:
         and sequence watermark for every recovered stock, even if Redis started
         empty. When a multicast publisher is configured, also seeds recovered
         per-symbol sequence numbers.
+
+        Args:
+            should_continue: Optional callback checked before each Redis write
+                and multicast seed to abort immediately on partition
+                revocation.
         """
         for stock_id, order_book in list(self.order_books.items()):
+            if (
+                should_continue is not None and not should_continue()
+            ) or self.order_books.get(stock_id) is not order_book:
+                break
             current_sequence = order_book.delta_buffer.current_sequence
             await order_book_cache.replace_order_book_and_deltas(
                 stock_id,
@@ -251,6 +264,10 @@ class MatchingEngine:
                 order_book.delta_buffer.get_recent_deltas(),
                 current_sequence,
             )
+            if (
+                should_continue is not None and not should_continue()
+            ) or self.order_books.get(stock_id) is not order_book:
+                break
             if self.multicast_publisher is not None and current_sequence > 0:
                 self.multicast_publisher.seed_sequence(
                     order_book.ticker, current_sequence

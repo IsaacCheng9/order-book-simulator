@@ -109,30 +109,17 @@ def validate_numeric_20_8(
         raise EventValidationError(f"{field} must be finite.")
     if parsed.is_signed():
         raise EventValidationError(f"{field} must not be negative.")
-    sign, digits, exp = parsed.as_tuple()
-    if not isinstance(exp, int):
-        raise EventValidationError(f"{field} must be finite.")
+    exp = parsed.as_tuple().exponent
+    if isinstance(exp, int) and (
+        exp < -MAX_NUMERIC_20_8_SCALE or exp > MAX_NUMERIC_20_8_EXPONENT
+    ):
+        raise EventValidationError(f"{field} exponent out of range for NUMERIC(20, 8).")
     if parsed == Decimal(0):
-        if exp < -MAX_NUMERIC_20_8_SCALE or exp > MAX_NUMERIC_20_8_EXPONENT:
-            raise EventValidationError(
-                f"{field} exponent out of range for NUMERIC(20, 8)."
-            )
         if not allow_zero:
             raise EventValidationError(f"{field} must be positive.")
         return Decimal(0)
     if parsed > MAX_NUMERIC_20_8_VALUE:
         raise EventValidationError(f"{field} exceeds NUMERIC(20, 8) limit.")
-    # Normalise trailing fractional zeros without rounding so canonical values
-    # such as "100.000000000" pass NUMERIC(20, 8) scale validation.
-    if exp < 0:
-        trimmed_len = len(digits)
-        while exp < 0 and trimmed_len > 1 and digits[trimmed_len - 1] == 0:
-            trimmed_len -= 1
-            exp += 1
-        if trimmed_len != len(digits):
-            parsed = Decimal((sign, digits[:trimmed_len], exp))
-    if exp < -MAX_NUMERIC_20_8_SCALE or exp > MAX_NUMERIC_20_8_EXPONENT:
-        raise EventValidationError(f"{field} exponent out of range for NUMERIC(20, 8).")
     return parsed
 
 

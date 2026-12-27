@@ -112,18 +112,35 @@ def test_validate_market_data_event_accepts_omitted_bids_and_asks():
 
 
 @pytest.mark.parametrize(
-    "raw_value,expected",
+    "raw_value",
     [
-        ("100.000000000", "100"),
-        ("100.1234567800", "100.12345678"),
-        ("0.000000010", "0.00000001"),
-        ("100." + "0" * 32, "100"),
+        "100.000000000",
+        "100.1234567800",
+        "0.000000010",
+        "100." + "0" * 32,
+        "10." + "0" * 66_000,
     ],
 )
-def test_validate_numeric_20_8_normalises_trailing_fractional_zeros(
+def test_validate_numeric_20_8_rejects_excess_trailing_fractional_zeros(
+    raw_value: str,
+):
+    """Reject decimals whose raw scale exceeds NUMERIC(20, 8), including padded zeros."""
+    with pytest.raises(EventValidationError):
+        validate_numeric_20_8(raw_value, "price")
+
+
+@pytest.mark.parametrize(
+    "raw_value,expected",
+    [
+        ("100.00000000", "100.00000000"),
+        ("100.12345678", "100.12345678"),
+        ("0.00000001", "0.00000001"),
+    ],
+)
+def test_validate_numeric_20_8_accepts_up_to_eight_fractional_digits(
     raw_value: str, expected: str
 ):
-    """Accept trailing fractional zeros when the canonical value fits NUMERIC(20, 8)."""
+    """Accept positive decimals within the NUMERIC(20, 8) scale limit."""
     assert validate_numeric_20_8(raw_value, "price") == Decimal(expected)
 
 
