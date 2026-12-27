@@ -7,6 +7,7 @@ import orjson
 import pytest
 from aiokafka import ConsumerRecord
 
+from order_book_simulator.common.events import validate_market_data_event
 from order_book_simulator.matching import order_consumer as order_consumer_module
 from order_book_simulator.matching.matching_engine import MatchingEngine
 from order_book_simulator.matching.order_book import OrderRejectionError
@@ -375,6 +376,162 @@ async def test_start_commits_and_logs_domain_rejected_order(
     assert fake_consumer.commit_count == 1
     assert fake_consumer.stopped is True
     assert "Rejecting domain-invalid Kafka order" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_live_rejection_emits_rejected_market_data_event_before_commit(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Emit a validated REJECTED market-data event strictly before committing."""
+    call_order: list[str] = []
+    order_id = str(uuid4())
+    stock_id = str(uuid4())
+    user_id = str(uuid4())
+    created_at = datetime(2026, 7, 26, 12, 0, 0, tzinfo=UTC).isoformat()
+
+    engine = AsyncMock()
+    engine.order_books = {}
+    engine.process_order.side_effect = OrderRejectionError(
+        "STOP orders are not supported."
+    )
+
+    async def spy_send_and_wait(topic: str, payload: bytes) -> None:
+        call_order.append(f"publish:{topic}")
+
+    engine.producer = AsyncMock()
+    engine.producer.send_and_wait = AsyncMock(side_effect=spy_send_and_wait)
+
+    class OrderedFakeConsumer(FakeKafkaConsumer):
+        async def commit(self) -> None:
+            call_order.append("commit")
+            await super().commit()
+
+    payload = orjson.dumps(
+        {
+            "schema_version": 2,
+            "type": "order",
+            "id": order_id,
+            "user_id": user_id,
+            "stock_id": stock_id,
+            "ticker": "AAPL",
+            "side": "BUY",
+            "order_type": "STOP",
+            "price": "100.00",
+            "quantity": "10",
+            "time_in_force": "GTC",
+            "client_order_id": "stop-cid-1",
+            "gateway_received_at": created_at,
+        }
+    )
+    OrderedFakeConsumer.queued_messages = [make_record(payload)]
+    OrderedFakeConsumer.last_instance = None
+    monkeypatch.setattr(order_consumer_module, "AIOKafkaConsumer", OrderedFakeConsumer)
+
+    consumer = OrderConsumer(matching_engine=cast(MatchingEngine, engine))
+    await consumer.start()
+
+    assert call_order == ["publish:market-data", "commit"]
+    engine.producer.send_and_wait.assert_awaited_once()
+    assert engine.producer.send_and_wait.await_args is not None
+    sent_topic, sent_bytes = engine.producer.send_and_wait.await_args.args
+    assert sent_topic == "market-data"
+    event = validate_market_data_event(orjson.loads(sent_bytes))
+    assert event["stock_id"] == stock_id
+    assert event["ticker"] == "AAPL"
+    assert event["trades"] == []
+    assert len(event["order_updates"]) == 1
+    update = event["order_updates"][0]
+    assert update["id"] == order_id
+    assert update["user_id"] == user_id
+    assert update["type"] == "STOP"
+    assert update["status"] == "REJECTED"
+    assert update["filled_quantity"] == "0"
+    assert update["time_in_force"] == "GTC"
+    assert update["rejection_reason"] == "STOP orders are not supported."
+
+
+@pytest.mark.asyncio
+async def test_replay_rejection_does_not_emit_rejected_market_data_event():
+    """Skip publishing REJECTED market-data events during startup replay."""
+    engine = AsyncMock()
+    engine.order_books = {}
+    engine.producer = AsyncMock()
+    engine.process_order.side_effect = OrderRejectionError(
+        "STOP orders are not supported."
+    )
+    consumer = OrderConsumer(matching_engine=cast(MatchingEngine, engine))
+
+    await consumer._process_message(make_record(valid_order_payload()), publish=False)
+
+    engine.producer.send_and_wait.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unpersistable_rejected_order_skips_publish_and_commits_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Do not crash or publish when rejected fields exceed NUMERIC(20, 8)."""
+    caplog.set_level("WARNING")
+    engine = AsyncMock()
+    engine.order_books = {}
+    engine.producer = AsyncMock()
+    engine.process_order.side_effect = OrderRejectionError(
+        "quantity exponent out of range for NUMERIC(20, 8)."
+    )
+    payload = orjson.dumps(
+        {
+            "schema_version": 2,
+            "type": "order",
+            "id": str(uuid4()),
+            "stock_id": str(uuid4()),
+            "ticker": "AAPL",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "price": "100.00",
+            "quantity": "1E+30",
+            "time_in_force": "GTC",
+            "gateway_received_at": datetime.now(UTC).isoformat(),
+        }
+    )
+    FakeKafkaConsumer.queued_messages = [make_record(payload)]
+    FakeKafkaConsumer.last_instance = None
+    monkeypatch.setattr(order_consumer_module, "AIOKafkaConsumer", FakeKafkaConsumer)
+
+    consumer = OrderConsumer(matching_engine=cast(MatchingEngine, engine))
+    await consumer.start()
+
+    engine.producer.send_and_wait.assert_not_awaited()
+    fake_consumer = FakeKafkaConsumer.last_instance
+    assert fake_consumer is not None
+    assert fake_consumer.commit_count == 1
+    assert "Skipping REJECTED order persistence" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_rejection_publish_failure_leaves_kafka_offset_uncommitted(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Propagate producer failure on REJECTED emit so offset stays uncommitted."""
+    engine = AsyncMock()
+    engine.order_books = {}
+    engine.process_order.side_effect = OrderRejectionError(
+        "STOP orders are not supported."
+    )
+    engine.producer = AsyncMock()
+    engine.producer.send_and_wait.side_effect = RuntimeError("kafka down")
+
+    FakeKafkaConsumer.queued_messages = [make_record(valid_order_payload())]
+    FakeKafkaConsumer.last_instance = None
+    monkeypatch.setattr(order_consumer_module, "AIOKafkaConsumer", FakeKafkaConsumer)
+
+    consumer = OrderConsumer(matching_engine=cast(MatchingEngine, engine))
+    with pytest.raises(RuntimeError, match="kafka down"):
+        await consumer.start()
+
+    fake_consumer = FakeKafkaConsumer.last_instance
+    assert fake_consumer is not None
+    assert fake_consumer.commit_count == 0
 
 
 @pytest.mark.asyncio

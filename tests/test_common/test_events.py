@@ -9,7 +9,9 @@ from order_book_simulator.common.events import (
     EVENT_SCHEMA_VERSION,
     LEGACY_ORDER_EVENT_SCHEMA_VERSION,
     MARKET_DATA_EVENT_SCHEMA_VERSION,
+    MAX_REJECTION_REASON_LENGTH,
     ORDER_EVENT_SCHEMA_VERSION,
+    VALID_ORDER_STATUSES,
     EventValidationError,
     validate_market_data_event,
     validate_numeric_20_8,
@@ -17,7 +19,7 @@ from order_book_simulator.common.events import (
     validate_order_schema_version,
     validate_schema_version,
 )
-from order_book_simulator.common.models import TimeInForce
+from order_book_simulator.common.models import OrderStatus, TimeInForce
 
 
 def _valid_event(stock_id: str | None = None) -> dict[str, Any]:
@@ -351,5 +353,62 @@ def test_validate_market_data_event_rejects_invalid_payloads(mutator):
     """Reject malformed, overflowing, or semantically inconsistent payloads."""
     event = _valid_event()
     mutator(event)
+    with pytest.raises(EventValidationError):
+        validate_market_data_event(event)
+
+
+def test_valid_order_statuses_includes_rejected():
+    """Include REJECTED in OrderStatus and VALID_ORDER_STATUSES."""
+    assert OrderStatus.REJECTED.value == "REJECTED"
+    assert "REJECTED" in VALID_ORDER_STATUSES
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"type": "STOP", "price": "100.00", "quantity": "10"},
+        {"type": "MARKET", "price": "100.00", "quantity": "10"},
+        {"type": "LIMIT", "price": None, "quantity": "10"},
+        {"type": "LIMIT", "price": "0", "quantity": "0"},
+        {"type": "LIMIT", "price": "-5.00", "quantity": "-1"},
+    ],
+)
+def test_validate_market_data_event_accepts_rejected_order_updates(
+    overrides: dict[str, Any],
+):
+    """Accept REJECTED order updates with rejection_reason and domain-bad fields."""
+    event = _valid_event()
+    event["order_updates"][0].update(
+        {
+            "status": "REJECTED",
+            "filled_quantity": "0",
+            "time_in_force": "IOC",
+            "rejection_reason": "STOP orders are not supported.",
+            **overrides,
+        }
+    )
+    assert validate_market_data_event(event) is event
+
+
+@pytest.mark.parametrize(
+    "bad_update",
+    [
+        {"status": "REJECTED", "filled_quantity": "1"},
+        {"status": "REJECTED", "rejection_reason": "bad\x00reason"},
+        {
+            "status": "REJECTED",
+            "rejection_reason": "x" * (MAX_REJECTION_REASON_LENGTH + 1),
+        },
+        {"status": "REJECTED", "rejection_reason": 123},
+        {"status": "REJECTED", "quantity": "1E+30"},
+        {"status": "REJECTED", "price": "999999999999.999999995"},
+    ],
+)
+def test_validate_market_data_event_rejects_invalid_rejected_updates(
+    bad_update: dict[str, Any],
+):
+    """Reject REJECTED order updates with fills, bad reasons, or NUMERIC overflow."""
+    event = _valid_event()
+    event["order_updates"][0].update({"filled_quantity": "0", **bad_update})
     with pytest.raises(EventValidationError):
         validate_market_data_event(event)

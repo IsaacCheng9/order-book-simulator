@@ -29,6 +29,8 @@ MAX_NUMERIC_20_8_EXPONENT = 11
 MAX_TICKER_LENGTH = 20
 MAX_TIME_IN_FORCE_LENGTH = 20
 MAX_CLIENT_ORDER_ID_LENGTH = 100
+MAX_REJECTION_REASON_LENGTH = 2000
+VALID_ORDER_STATUSES = frozenset(status.value for status in OrderStatus)
 
 
 class EventValidationError(ValueError):
@@ -227,6 +229,7 @@ def validate_numeric_20_8(
     field: str,
     *,
     allow_zero: bool = False,
+    allow_negative: bool = False,
 ) -> Decimal:
     """Parse and validate a Decimal fitting PostgreSQL NUMERIC(20, 8)."""
     if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
@@ -237,7 +240,7 @@ def validate_numeric_20_8(
         raise EventValidationError(f"{field} must be a valid decimal.") from exc
     if not parsed.is_finite():
         raise EventValidationError(f"{field} must be finite.")
-    if parsed.is_signed():
+    if not allow_negative and parsed.is_signed():
         raise EventValidationError(f"{field} must not be negative.")
     exp = parsed.as_tuple().exponent
     if isinstance(exp, int) and (
@@ -248,7 +251,7 @@ def validate_numeric_20_8(
         if not allow_zero:
             raise EventValidationError(f"{field} must be positive.")
         return Decimal(0)
-    if parsed > MAX_NUMERIC_20_8_VALUE:
+    if abs(parsed) > MAX_NUMERIC_20_8_VALUE:
         raise EventValidationError(f"{field} exceeds NUMERIC(20, 8) limit.")
     return parsed
 
@@ -374,40 +377,58 @@ def _validate_order_updates(order_updates: Any, event_stock_id: UUID) -> None:
                 f"order_updates[{idx}].status is not a valid OrderStatus."
             ) from exc
 
-        quantity = _parse_decimal(
-            order.get("quantity"), f"order_updates[{idx}].quantity"
-        )
-        filled_quantity = _parse_decimal(
-            order.get("filled_quantity"),
-            f"order_updates[{idx}].filled_quantity",
-            allow_zero=True,
-        )
-        if filled_quantity > quantity:
-            raise EventValidationError(
-                f"order_updates[{idx}].filled_quantity exceeds quantity."
+        if order_status == OrderStatus.REJECTED:
+            _parse_decimal(
+                order.get("quantity"),
+                f"order_updates[{idx}].quantity",
+                allow_zero=True,
+                allow_negative=True,
             )
-        if order_status == OrderStatus.PENDING and filled_quantity > Decimal(0):
-            raise EventValidationError(
-                f"order_updates[{idx}] PENDING order cannot have positive "
-                "filled_quantity."
+            filled_quantity = _parse_decimal(
+                order.get("filled_quantity"),
+                f"order_updates[{idx}].filled_quantity",
+                allow_zero=True,
             )
-        if order_status == OrderStatus.PARTIALLY_FILLED and (
-            filled_quantity <= Decimal(0) or filled_quantity >= quantity
-        ):
-            raise EventValidationError(
-                f"order_updates[{idx}] PARTIALLY_FILLED order must have "
-                "0 < filled_quantity < quantity."
+            if filled_quantity > Decimal(0):
+                raise EventValidationError(
+                    f"order_updates[{idx}] REJECTED order cannot have positive "
+                    "filled_quantity."
+                )
+        else:
+            quantity = _parse_decimal(
+                order.get("quantity"), f"order_updates[{idx}].quantity"
             )
-        if order_status == OrderStatus.FILLED and filled_quantity != quantity:
-            raise EventValidationError(
-                f"order_updates[{idx}] FILLED order must have filled_quantity "
-                "equal to quantity."
+            filled_quantity = _parse_decimal(
+                order.get("filled_quantity"),
+                f"order_updates[{idx}].filled_quantity",
+                allow_zero=True,
             )
-        if order_status == OrderStatus.CANCELLED and filled_quantity >= quantity:
-            raise EventValidationError(
-                f"order_updates[{idx}] CANCELLED order must have "
-                "filled_quantity strictly less than quantity."
-            )
+            if filled_quantity > quantity:
+                raise EventValidationError(
+                    f"order_updates[{idx}].filled_quantity exceeds quantity."
+                )
+            if order_status == OrderStatus.PENDING and filled_quantity > Decimal(0):
+                raise EventValidationError(
+                    f"order_updates[{idx}] PENDING order cannot have positive "
+                    "filled_quantity."
+                )
+            if order_status == OrderStatus.PARTIALLY_FILLED and (
+                filled_quantity <= Decimal(0) or filled_quantity >= quantity
+            ):
+                raise EventValidationError(
+                    f"order_updates[{idx}] PARTIALLY_FILLED order must have "
+                    "0 < filled_quantity < quantity."
+                )
+            if order_status == OrderStatus.FILLED and filled_quantity != quantity:
+                raise EventValidationError(
+                    f"order_updates[{idx}] FILLED order must have filled_quantity "
+                    "equal to quantity."
+                )
+            if order_status == OrderStatus.CANCELLED and filled_quantity >= quantity:
+                raise EventValidationError(
+                    f"order_updates[{idx}] CANCELLED order must have "
+                    "filled_quantity strictly less than quantity."
+                )
         if order.get("total_fee") is not None:
             _parse_decimal(
                 order["total_fee"],
@@ -416,7 +437,15 @@ def _validate_order_updates(order_updates: Any, event_stock_id: UUID) -> None:
             )
 
         raw_price = order.get("price")
-        if order_type == OrderType.MARKET:
+        if order_status == OrderStatus.REJECTED:
+            if raw_price is not None:
+                _parse_decimal(
+                    raw_price,
+                    f"order_updates[{idx}].price",
+                    allow_zero=True,
+                    allow_negative=True,
+                )
+        elif order_type == OrderType.MARKET:
             if raw_price is not None:
                 raise EventValidationError(
                     f"order_updates[{idx}].price must be null for MARKET orders."
@@ -429,6 +458,9 @@ def _validate_order_updates(order_updates: Any, event_stock_id: UUID) -> None:
         )
         _validate_optional_str(
             order, "client_order_id", max_length=MAX_CLIENT_ORDER_ID_LENGTH
+        )
+        _validate_optional_str(
+            order, "rejection_reason", max_length=MAX_REJECTION_REASON_LENGTH
         )
         _parse_iso_timestamp(
             order.get("created_at"), f"order_updates[{idx}].created_at"

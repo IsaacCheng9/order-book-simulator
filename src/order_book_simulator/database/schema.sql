@@ -8,7 +8,8 @@ CREATE TYPE order_status AS ENUM (
     'PENDING',
     'PARTIALLY_FILLED',
     'FILLED',
-    'CANCELLED'
+    'CANCELLED',
+    'REJECTED'
 );
 -- Stock table
 CREATE TABLE stock (
@@ -39,6 +40,7 @@ CREATE TABLE order_ (
     total_fee NUMERIC(20, 8) DEFAULT 0,
     time_in_force VARCHAR(20),
     client_order_id VARCHAR(100),
+    rejection_reason TEXT,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (stock_id) REFERENCES stock(id)
